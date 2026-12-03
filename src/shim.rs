@@ -19,7 +19,6 @@ pub fn write_shim(bin_dir: &Path, bin_name: &str, script: &Path) -> Result<Vec<P
 
     let absolute = script.is_absolute();
     let posix_path = script.to_string_lossy().replace('\\', "/");
-    let windows_path = script.to_string_lossy().replace('/', "\\");
 
     let mut created = Vec::new();
 
@@ -41,6 +40,7 @@ pub fn write_shim(bin_dir: &Path, bin_name: &str, script: &Path) -> Result<Vec<P
 
     #[cfg(windows)]
     {
+        let windows_path = script.to_string_lossy().replace('/', "\\");
         let body = if absolute {
             format!("node \"{windows_path}\" %*")
         } else {
