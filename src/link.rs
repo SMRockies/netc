@@ -31,13 +31,12 @@ impl LinkMode {
 /// Points `link_path` at `target`, replacing anything already there.
 pub fn create_dir_link(link_path: &Path, target: &Path, copy: bool) -> Result<LinkMode> {
     if let Some(parent) = link_path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
     util::remove_path(link_path)?;
 
-    let target = fs::canonicalize(target)
-        .with_context(|| format!("resolving {}", target.display()))?;
+    let target =
+        fs::canonicalize(target).with_context(|| format!("resolving {}", target.display()))?;
 
     if copy {
         util::copy_dir(&target, link_path)?;

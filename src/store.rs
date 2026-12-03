@@ -150,10 +150,7 @@ pub fn list_installed(context: &Context) -> Result<Vec<PackageMeta>> {
 }
 
 fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
-    match (
-        semver::Version::parse(left),
-        semver::Version::parse(right),
-    ) {
+    match (semver::Version::parse(left), semver::Version::parse(right)) {
         (Ok(left), Ok(right)) => left.cmp(&right),
         _ => left.cmp(right),
     }
@@ -267,20 +264,20 @@ fn install_package(
         };
         child_options.ancestors.insert(key_of(name, version));
 
-        let installed = match ensure_package(context, &dependency, &dependency_version, &child_options)
-        {
-            Ok(installed) => installed,
-            Err(error) => {
-                if optional {
-                    eprintln!(
-                        "{} skipping optional dependency {dependency}: {error}",
-                        util::yellow("netc: warn:")
-                    );
-                    continue;
+        let installed =
+            match ensure_package(context, &dependency, &dependency_version, &child_options) {
+                Ok(installed) => installed,
+                Err(error) => {
+                    if optional {
+                        eprintln!(
+                            "{} skipping optional dependency {dependency}: {error}",
+                            util::yellow("netc: warn:")
+                        );
+                        continue;
+                    }
+                    return Err(error);
                 }
-                return Err(error);
-            }
-        };
+            };
 
         resolved_dependencies.insert(dependency.clone(), dependency_version);
         children.push((dependency, installed));
@@ -324,14 +321,17 @@ fn install_package(
             name,
             version,
             &package_scripts,
-            &[context.bin_dir.clone()],
+            std::slice::from_ref(&context.bin_dir),
         )?;
     }
 
     let meta = PackageMeta {
         name: name.to_string(),
         version: version.to_string(),
-        integrity: manifest.dist.as_ref().and_then(|dist| dist.integrity.clone()),
+        integrity: manifest
+            .dist
+            .as_ref()
+            .and_then(|dist| dist.integrity.clone()),
         resolved: manifest.dist.as_ref().and_then(|dist| dist.tarball.clone()),
         dependencies: resolved_dependencies,
         bin: registry::normalize_bin(name, &manifest.bin),
@@ -392,7 +392,13 @@ fn finish_entry(
     if !meta.scripts_run && !context.ignore_scripts {
         run_scripts_if_needed(context, dir, &mut meta)?;
     }
-    Ok(Some(reused(context, name, version, dir.to_path_buf(), meta)))
+    Ok(Some(reused(
+        context,
+        name,
+        version,
+        dir.to_path_buf(),
+        meta,
+    )))
 }
 
 fn reused(
@@ -426,7 +432,7 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
             &meta.name,
             &meta.version,
             &meta.scripts,
-            &[context.bin_dir.clone()],
+            std::slice::from_ref(&context.bin_dir),
         )?;
     }
     meta.scripts_run = true;

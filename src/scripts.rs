@@ -190,7 +190,10 @@ mod tests {
         )
         .unwrap();
         let scripts = package_scripts(&dir).unwrap();
-        assert_eq!(scripts.get("postinstall").map(String::as_str), Some("node build.js"));
+        assert_eq!(
+            scripts.get("postinstall").map(String::as_str),
+            Some("node build.js")
+        );
         let _ = util::remove_path(&dir);
 
         let empty = temp_dir("pkgjson-empty");

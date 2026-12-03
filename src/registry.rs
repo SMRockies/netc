@@ -162,7 +162,11 @@ pub fn packument(context: &Context, name: &str, refresh: bool) -> Result<Packume
 pub fn resolve(context: &Context, name: &str, range: &str) -> Result<(String, VersionMeta)> {
     let document = packument(context, name, false)?;
     let requested = range.trim();
-    let requested = if requested.is_empty() { "latest" } else { requested };
+    let requested = if requested.is_empty() {
+        "latest"
+    } else {
+        requested
+    };
 
     if requested == "latest" || requested == "*" {
         if let Some(latest) = document.dist_tags.get("latest") {
@@ -274,7 +278,9 @@ pub fn tarball(context: &Context, meta: &VersionMeta) -> Result<Tarball> {
     }
 
     fs::create_dir_all(&context.tmp_dir)?;
-    let temporary = context.tmp_dir.join(format!("{key}.{}.tmp", std::process::id()));
+    let temporary = context
+        .tmp_dir
+        .join(format!("{key}.{}.tmp", std::process::id()));
     fs::write(&temporary, &data).with_context(|| format!("writing {}", temporary.display()))?;
     if fs::rename(&temporary, &file).is_err() {
         let _ = fs::remove_file(&file);
@@ -286,7 +292,10 @@ pub fn tarball(context: &Context, meta: &VersionMeta) -> Result<Tarball> {
         .stats
         .bytes
         .set(context.stats.bytes.get() + data.len() as u64);
-    context.stats.downloads.set(context.stats.downloads.get() + 1);
+    context
+        .stats
+        .downloads
+        .set(context.stats.downloads.get() + 1);
 
     Ok(Tarball {
         path: file,

@@ -58,8 +58,7 @@ impl FileLock {
 
     fn acquire_with(path: &Path, label: &str, timing: Timing) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let started = SystemTime::now();
         let mut announced = false;
@@ -99,8 +98,7 @@ impl FileLock {
                     thread::sleep(POLL_INTERVAL);
                 }
                 Err(error) => {
-                    return Err(error)
-                        .with_context(|| format!("creating lock {}", path.display()));
+                    return Err(error).with_context(|| format!("creating lock {}", path.display()));
                 }
             }
         }

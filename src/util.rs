@@ -61,7 +61,8 @@ pub fn read_json_opt<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Opti
         Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
     };
     let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-    let value = serde_json::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
+    let value =
+        serde_json::from_str(text).with_context(|| format!("parsing {}", path.display()))?;
     Ok(Some(value))
 }
 
@@ -262,8 +263,7 @@ fn same_volume(from: &Path, to: &Path) -> bool {
         (Some(left), Some(right)) => {
             #[cfg(windows)]
             {
-                left.as_os_str()
-                    .eq_ignore_ascii_case(right.as_os_str())
+                left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
             }
             #[cfg(not(windows))]
             {
@@ -307,7 +307,10 @@ mod tests {
         let from = PathBuf::from("C:/proj/node_modules/.bin");
         let to = PathBuf::from("C:/store/packages/foo/1.0.0/bin/cli.js");
         let rel = relative_path(&from, &to);
-        assert_eq!(rel, PathBuf::from("../../../store/packages/foo/1.0.0/bin/cli.js"));
+        assert_eq!(
+            rel,
+            PathBuf::from("../../../store/packages/foo/1.0.0/bin/cli.js")
+        );
     }
 
     #[test]
@@ -325,6 +328,9 @@ mod tests {
         assert!(!out.to_string_lossy().contains("C:"));
     }
 
+    // Drive letters only mean "volume" on Windows; elsewhere these are just path
+    // components, so the cross-volume behaviour cannot be exercised.
+    #[cfg(windows)]
     #[test]
     fn relative_or_absolute_cross_drive_is_absolute() {
         let from = PathBuf::from("C:/proj/node_modules/.bin");
@@ -334,6 +340,7 @@ mod tests {
         assert!(out.is_absolute());
     }
 
+    #[cfg(windows)]
     #[test]
     fn relative_or_absolute_case_insensitive_drive() {
         let from = PathBuf::from("c:/proj/.bin");
@@ -364,7 +371,10 @@ mod tests {
         let data = b"hello";
         // sha1 base64 of "hello" = qUqP5cyxm6YcTAhz05Hph5gvu9M=
         assert!(verify_integrity(data, "sha1-qvTGHdzF6KLavt4PO0gs2a6pQ00="));
-        assert!(!verify_integrity(data, "sha1-0000000000000000000000000000000000000000"));
+        assert!(!verify_integrity(
+            data,
+            "sha1-0000000000000000000000000000000000000000"
+        ));
     }
 
     #[test]

@@ -254,12 +254,18 @@ fn command_list(context: &Context, flags: &Flags) -> Result<u8> {
 
     let dir = project_dir();
     let Some(project) = manifest::load(&dir)? else {
-        println!("{}", util::dim(&format!("no netc.json in {}", dir.display())));
+        println!(
+            "{}",
+            util::dim(&format!("no netc.json in {}", dir.display()))
+        );
         return Ok(0);
     };
 
     if project.dependencies.is_empty() && project.dev_dependencies.is_empty() {
-        println!("{}", util::dim("no dependencies — try `netc add <package>`"));
+        println!(
+            "{}",
+            util::dim("no dependencies — try `netc add <package>`")
+        );
         return Ok(0);
     }
 

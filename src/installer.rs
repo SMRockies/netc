@@ -279,7 +279,10 @@ pub fn install_project(context: &Context, dir: &Path, copy: bool) -> Result<Vec<
         .cloned()
         .collect();
     for name in stale {
-        util::remove_path(&dir.join("node_modules").join(name.split('/').collect::<PathBuf>()))?;
+        util::remove_path(
+            &dir.join("node_modules")
+                .join(name.split('/').collect::<PathBuf>()),
+        )?;
         state.links.remove(&name);
         let bins: Vec<String> = state
             .bins
@@ -300,12 +303,7 @@ pub fn install_project(context: &Context, dir: &Path, copy: bool) -> Result<Vec<
 }
 
 /// Runs a project-level lifecycle event (`preinstall`/`postinstall`) from netc.json.
-fn run_project_event(
-    context: &Context,
-    dir: &Path,
-    project: &Manifest,
-    event: &str,
-) -> Result<()> {
+fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &str) -> Result<()> {
     if context.ignore_scripts {
         return Ok(());
     }
@@ -315,7 +313,7 @@ fn run_project_event(
         &project.version,
         &project.scripts,
         event,
-        &[context.bin_dir.clone()],
+        std::slice::from_ref(&context.bin_dir),
     )?;
     Ok(())
 }
@@ -406,7 +404,10 @@ pub fn remove_packages(
             state.bins.remove(&bin);
         }
 
-        util::remove_path(&dir.join("node_modules").join(name.split('/').collect::<PathBuf>()))?;
+        util::remove_path(
+            &dir.join("node_modules")
+                .join(name.split('/').collect::<PathBuf>()),
+        )?;
         state.links.remove(name);
 
         if purge {
@@ -493,51 +494,105 @@ mod tests {
     #[test]
     fn parse_plain_name() {
         let parsed = parse_spec("lodash").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "lodash".into(), range: "latest".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "lodash".into(),
+                range: "latest".into()
+            }
+        );
     }
 
     #[test]
     fn parse_plain_with_version() {
         let parsed = parse_spec("lodash@4.17.21").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "lodash".into(), range: "4.17.21".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "lodash".into(),
+                range: "4.17.21".into()
+            }
+        );
     }
 
     #[test]
     fn parse_plain_with_range() {
         let parsed = parse_spec("lodash@^4.0.0").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "lodash".into(), range: "^4.0.0".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "lodash".into(),
+                range: "^4.0.0".into()
+            }
+        );
     }
 
     #[test]
     fn parse_scoped_latest() {
         let parsed = parse_spec("@types/node").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "@types/node".into(), range: "latest".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "@types/node".into(),
+                range: "latest".into()
+            }
+        );
     }
 
     #[test]
     fn parse_scoped_with_version() {
         let parsed = parse_spec("@types/node@18.0.0").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "@types/node".into(), range: "18.0.0".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "@types/node".into(),
+                range: "18.0.0".into()
+            }
+        );
     }
 
     #[test]
     fn parse_scoped_with_range() {
         let parsed = parse_spec("@scope/pkg@>=1.0.0 <2.0.0").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "@scope/pkg".into(), range: ">=1.0.0 <2.0.0".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "@scope/pkg".into(),
+                range: ">=1.0.0 <2.0.0".into()
+            }
+        );
     }
 
     #[test]
     fn parse_trims_whitespace() {
         let parsed = parse_spec("  foo@1.0  ").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "foo".into(), range: "1.0".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "foo".into(),
+                range: "1.0".into()
+            }
+        );
     }
 
     #[test]
     fn parse_empty_range_defaults_to_latest() {
         let parsed = parse_spec("foo@").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "foo".into(), range: "latest".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "foo".into(),
+                range: "latest".into()
+            }
+        );
         let parsed = parse_spec("@scope/pkg@").unwrap();
-        assert_eq!(parsed, ParsedSpec { name: "@scope/pkg".into(), range: "latest".into() });
+        assert_eq!(
+            parsed,
+            ParsedSpec {
+                name: "@scope/pkg".into(),
+                range: "latest".into()
+            }
+        );
     }
 
     #[test]

@@ -262,7 +262,10 @@ mod tests {
         }"#;
         let lock: Lockfile = serde_json::from_str(json).unwrap();
         assert_eq!(lock.lockfile_version, 1);
-        assert_eq!(lock.importers.get(".").unwrap().dependencies.get("foo"), Some(&"1.0.0".to_string()));
+        assert_eq!(
+            lock.importers.get(".").unwrap().dependencies.get("foo"),
+            Some(&"1.0.0".to_string())
+        );
     }
 
     #[test]

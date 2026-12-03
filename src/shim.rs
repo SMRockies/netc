@@ -56,9 +56,8 @@ pub fn write_shim(bin_dir: &Path, bin_name: &str, script: &Path) -> Result<Vec<P
         } else {
             format!("& node \"$basedir\\{windows_path}\" @args")
         };
-        let ps1 = format!(
-            "$basedir = Split-Path -Parent $MyInvocation.MyCommand.Path\r\n{ps1_body}\r\n"
-        );
+        let ps1 =
+            format!("$basedir = Split-Path -Parent $MyInvocation.MyCommand.Path\r\n{ps1_body}\r\n");
         let ps1_path = bin_dir.join(format!("{bin_name}.ps1"));
         util::write_text(&ps1_path, &ps1)?;
         created.push(ps1_path);

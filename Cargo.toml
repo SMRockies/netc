@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.74"
 description = "A device-global package manager: install a package once, link it into every project on the machine (works across drives and USB sticks)."
 license = "MIT"
-repository = "https://example.invalid/netc"
+repository = "https://github.com/SMRockies/netc"
 keywords = ["package-manager", "store", "link", "offline", "cli"]
 categories = ["development-tools", "command-line-utilities"]
 
