@@ -212,6 +212,15 @@ pub fn add_packages(
             mode,
             bins,
         });
+
+        // Record this installation in the project registry
+        let deps: BTreeMap<String, String> = installed.meta.dependencies.clone();
+        if let Err(e) = crate::config::record_installation(context, &installed, &deps) {
+            eprintln!(
+                "{}: warning: failed to record installation: {e}",
+                util::yellow("netc:")
+            );
+        }
     }
 
     project.save(dir)?;
