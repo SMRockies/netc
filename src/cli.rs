@@ -1,0 +1,598 @@
+//! Command line interface.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{anyhow, bail, Context as _, Result};
+
+use crate::config::Context;
+use crate::installer;
+use crate::link;
+use crate::manifest;
+use crate::scripts;
+use crate::store;
+use crate::util;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Default, Clone)]
+struct Flags {
+    global: bool,
+    dev: bool,
+    copy: bool,
+    force: bool,
+    offline: bool,
+    purge: bool,
+    ignore_scripts: bool,
+    home: Option<PathBuf>,
+    registry: Option<String>,
+}
+
+fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
+    let mut flags = Flags::default();
+    let mut positional = Vec::new();
+    let mut index = 0;
+
+    while index < args.len() {
+        let argument = args[index].as_str();
+        if argument == "--" {
+            positional.extend_from_slice(&args[index + 1..]);
+            break;
+        }
+        match argument {
+            "-g" | "--global" => flags.global = true,
+            "-D" | "--save-dev" | "--dev" => flags.dev = true,
+            "--copy" => flags.copy = true,
+            "-f" | "--force" => flags.force = true,
+            "--offline" => flags.offline = true,
+            "--purge" => flags.purge = true,
+            "--ignore-scripts" => flags.ignore_scripts = true,
+            "-h" | "--help" => return Ok((flags, vec!["help".to_string()])),
+            "-v" | "--version" => return Ok((flags, vec!["version".to_string()])),
+            "--home" | "--registry" | "--store" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .with_context(|| format!("{argument} needs a value"))?
+                    .clone();
+                if argument == "--registry" {
+                    flags.registry = Some(value);
+                } else {
+                    flags.home = Some(PathBuf::from(value));
+                }
+            }
+            _ => {
+                if let Some(value) = argument.strip_prefix("--home=") {
+                    flags.home = Some(PathBuf::from(value));
+                } else if let Some(value) = argument.strip_prefix("--registry=") {
+                    flags.registry = Some(value.to_string());
+                } else if argument.starts_with('-') && argument != "-" {
+                    bail!("unknown option {argument}");
+                } else {
+                    positional.push(argument.to_string());
+                }
+            }
+        }
+        index += 1;
+    }
+
+    Ok((flags, positional))
+}
+
+pub fn run(args: Vec<String>) -> Result<u8> {
+    let Some(first) = args.first().cloned() else {
+        print_help();
+        return Ok(0);
+    };
+
+    match first.as_str() {
+        "help" | "--help" | "-h" => {
+            print_help();
+            return Ok(0);
+        }
+        "version" | "--version" | "-v" => {
+            println!("netc {VERSION}");
+            return Ok(0);
+        }
+        "run" => return command_run(&args[1..]),
+        "exec" | "x" => return command_exec(&args[1..]),
+        _ => {}
+    }
+
+    let (flags, positional) = parse_flags(&args)?;
+    let Some(command) = positional.first().cloned() else {
+        print_help();
+        return Ok(0);
+    };
+    let params: Vec<String> = positional[1..].to_vec();
+    let context = Context::load(
+        flags.home.clone(),
+        flags.registry.clone(),
+        flags.offline,
+        flags.force,
+    )?
+    .with_ignore_scripts(flags.ignore_scripts);
+
+    match command.as_str() {
+        "init" => command_init(),
+        "install" | "add" | "i" => command_install(&context, &flags, &params),
+        "remove" | "rm" | "uninstall" => command_remove(&context, &flags, &params),
+        "list" | "ls" => command_list(&context, &flags),
+        "which" => command_which(&context, &params),
+        "bin" => {
+            println!("{}", context.bin_dir.display());
+            Ok(0)
+        }
+        "store" => command_store(&context, &params),
+        "doctor" => command_doctor(&context),
+        other => bail!("unknown command \"{other}\" (run `netc help`)"),
+    }
+}
+
+fn command_init() -> Result<u8> {
+    let dir = std::env::current_dir()?;
+    if manifest::manifest_path(&dir).exists() {
+        println!("{} netc.json already exists", util::yellow("netc:"));
+        return Ok(0);
+    }
+    let project = manifest::ensure(&dir)?;
+    println!("created {}", manifest::manifest_path(&dir).display());
+    println!("  name: {}", project.name);
+    Ok(0)
+}
+
+fn command_install(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
+    if flags.global {
+        if params.is_empty() {
+            let state = manifest::load_global(context)?;
+            if state.tools.is_empty() {
+                println!("{}", util::dim("no global tools installed"));
+            } else {
+                for (name, tool) in &state.tools {
+                    println!("{:<30} {}", util::bold(name), tool.version);
+                }
+            }
+            return Ok(0);
+        }
+
+        let added = installer::add_global(context, params)?;
+        println!("{}", util::bold("netc add --global"));
+        for tool in added {
+            let origin = if tool.cached {
+                util::dim("reused from store")
+            } else {
+                util::dim("downloaded")
+            };
+            println!(
+                "  {} {} {} {}",
+                util::green("+"),
+                tool.name,
+                tool.version,
+                origin
+            );
+            if !tool.bins.is_empty() {
+                println!("    bins: {}", tool.bins.join(", "));
+            }
+        }
+        println!("{} {}", util::dim("bin:"), context.bin_dir.display());
+        return Ok(0);
+    }
+
+    let dir = project_dir();
+    if params.is_empty() {
+        let installed = installer::install_project(context, &dir, flags.copy)?;
+        if installed.is_empty() {
+            println!("{}", util::dim("nothing to install"));
+        } else {
+            println!("{}", util::bold("netc install"));
+            for root in installed {
+                let origin = if root.cached { "store" } else { "downloaded" };
+                println!(
+                    "  {} {} {} [{}]",
+                    util::green("+"),
+                    root.name,
+                    root.version,
+                    origin
+                );
+            }
+        }
+    } else {
+        let added = installer::add_packages(context, &dir, params, flags.dev, flags.copy)?;
+        println!("{}", util::bold("netc add"));
+        for root in added {
+            let origin = if root.cached {
+                util::dim("reused from store")
+            } else {
+                util::dim("downloaded")
+            };
+            println!(
+                "  {} {} {} {} [{}]",
+                util::green("+"),
+                root.name,
+                root.version,
+                origin,
+                root.mode.as_str()
+            );
+            if !root.bins.is_empty() {
+                println!("    bins: {}", root.bins.join(", "));
+            }
+        }
+    }
+
+    print_stats(context);
+    Ok(0)
+}
+
+fn command_remove(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
+    if params.is_empty() {
+        bail!("usage: netc remove <package...>");
+    }
+    if flags.global {
+        for name in installer::remove_global(context, params)? {
+            println!("{} {}", util::red("-"), name);
+        }
+        return Ok(0);
+    }
+    let dir = project_dir();
+    for name in installer::remove_packages(context, &dir, params, flags.purge)? {
+        println!("{} {}", util::red("-"), name);
+    }
+    Ok(0)
+}
+
+fn command_list(context: &Context, flags: &Flags) -> Result<u8> {
+    if flags.global {
+        let state = manifest::load_global(context)?;
+        if state.tools.is_empty() {
+            println!("{}", util::dim("no global tools installed"));
+        }
+        for (name, tool) in state.tools {
+            println!("{:<30} {:<14} {}", name, tool.version, tool.bins.join(", "));
+        }
+        return Ok(0);
+    }
+
+    let dir = project_dir();
+    let Some(project) = manifest::load(&dir)? else {
+        println!("{}", util::dim(&format!("no netc.json in {}", dir.display())));
+        return Ok(0);
+    };
+
+    if project.dependencies.is_empty() && project.dev_dependencies.is_empty() {
+        println!("{}", util::dim("no dependencies — try `netc add <package>`"));
+        return Ok(0);
+    }
+
+    let state = manifest::load_state(&dir)?;
+    println!("{} {}", util::dim("project:"), dir.display());
+    for (name, range) in project
+        .dependencies
+        .iter()
+        .chain(project.dev_dependencies.iter())
+    {
+        let dev = project.dev_dependencies.contains_key(name);
+        let version = state
+            .links
+            .get(name)
+            .map(|record| record.version.clone())
+            .unwrap_or_else(|| range.clone());
+        let mode = state
+            .links
+            .get(name)
+            .map(|record| record.mode.clone())
+            .unwrap_or_else(|| "-".to_string());
+        println!(
+            "  {:<28} {:<14} {:<10} {}",
+            name,
+            version,
+            mode,
+            if dev { util::dim("dev") } else { String::new() }
+        );
+    }
+    Ok(0)
+}
+
+fn command_which(context: &Context, params: &[String]) -> Result<u8> {
+    let Some(name) = params.first() else {
+        bail!("usage: netc which <bin>");
+    };
+    let dir = project_dir();
+    match find_bin(context, &dir, name) {
+        Some(path) => {
+            println!("{}", path.display());
+            Ok(0)
+        }
+        None => bail!("bin \"{name}\" is not linked in this project and not installed globally"),
+    }
+}
+
+fn command_store(context: &Context, params: &[String]) -> Result<u8> {
+    match params.first().map(String::as_str).unwrap_or("path") {
+        "path" => {
+            println!("{}", context.store_root.display());
+            Ok(0)
+        }
+        "list" => {
+            let installed = store::list_installed(context)?;
+            if installed.is_empty() {
+                println!("{}", util::dim("device store is empty"));
+                return Ok(0);
+            }
+            let mut total = 0u64;
+            for meta in installed {
+                let size = util::dir_size(&store::package_dir(context, &meta.name, &meta.version));
+                total += size;
+                println!(
+                    "{:<32} {:<14} {}",
+                    meta.name,
+                    meta.version,
+                    util::human_bytes(size)
+                );
+            }
+            println!("{} {}", util::dim("total:"), util::human_bytes(total));
+            Ok(0)
+        }
+        "prune" => {
+            let (files, bytes) = store::prune_cache(context)?;
+            println!(
+                "removed {files} cached tarballs ({})",
+                util::human_bytes(bytes)
+            );
+            Ok(0)
+        }
+        "verify" => {
+            let installed = store::list_installed(context)?;
+            let mut broken = 0;
+            for meta in &installed {
+                let dir = store::package_dir(context, &meta.name, &meta.version);
+                if !dir.join(store::MARKER).is_file() {
+                    broken += 1;
+                    println!(
+                        "{} {}@{} is missing from the store",
+                        util::yellow("!"),
+                        meta.name,
+                        meta.version
+                    );
+                }
+            }
+            println!("{} packages checked, {broken} broken", installed.len());
+            Ok(0)
+        }
+        other => bail!("unknown store command \"{other}\" (try path, list, prune, verify)"),
+    }
+}
+
+fn command_doctor(context: &Context) -> Result<u8> {
+    println!("{} {}", util::bold("netc"), VERSION);
+    println!(
+        "{:<14} {}",
+        "node",
+        node_version().unwrap_or_else(|| "not found".to_string())
+    );
+    println!("{:<14} {}", "platform", std::env::consts::OS);
+    println!("{:<14} {}", "store", context.store_root.display());
+    println!("{:<14} {}", "bin", context.bin_dir.display());
+    println!("{:<14} {}", "registry", context.registry);
+
+    let installed = store::list_installed(context)?;
+    let mut total = 0u64;
+    for meta in &installed {
+        total += util::dir_size(&store::package_dir(context, &meta.name, &meta.version));
+    }
+    println!(
+        "{:<14} {} packages, {}",
+        "store size",
+        installed.len(),
+        util::human_bytes(total)
+    );
+
+    let probe = context.tmp_dir.join("link-probe");
+    let _ = util::remove_path(&probe);
+    match link::create_dir_link(&probe, &context.packages_dir, false) {
+        Ok(mode) => {
+            println!("{:<14} {}", "link support", util::green(mode.as_str()));
+            let _ = util::remove_path(&probe);
+        }
+        Err(error) => println!("{:<14} {}", "link support", util::red(&error.to_string())),
+    }
+
+    let project = project_dir();
+    println!("{:<14} {}", "project", project.display());
+
+    let path_value = std::env::var_os("PATH").unwrap_or_default();
+    let on_path = std::env::split_paths(&path_value).any(|entry| entry == context.bin_dir);
+    println!(
+        "{:<14} {}",
+        "bin on PATH",
+        if on_path {
+            util::green("yes")
+        } else {
+            util::yellow("no")
+        }
+    );
+    if !on_path {
+        println!(
+            "  {}",
+            util::dim(&format!(
+                "add {} to PATH to use globally installed tools everywhere",
+                context.bin_dir.display()
+            ))
+        );
+    }
+    Ok(0)
+}
+
+fn command_run(args: &[String]) -> Result<u8> {
+    let Some(script_name) = args.first() else {
+        bail!("usage: netc run <script> [args...]");
+    };
+    let context = Context::load(None, None, false, false)?;
+    let dir = project_dir();
+    let project = manifest::load(&dir)?.ok_or_else(|| {
+        anyhow!(
+            "no netc.json found in {} or any parent directory",
+            dir.display()
+        )
+    })?;
+    let Some(script) = project.scripts.get(script_name) else {
+        bail!("script \"{script_name}\" is not defined in netc.json");
+    };
+    println!("{} {}", util::dim(">"), script);
+    let status = spawn_shell(script, &args[1..], &dir, &context)?;
+    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+fn command_exec(args: &[String]) -> Result<u8> {
+    let Some(bin) = args.first() else {
+        bail!("usage: netc exec <bin> [args...]");
+    };
+    let context = Context::load(None, None, false, false)?;
+    let dir = project_dir();
+    let path = find_bin(&context, &dir, bin)
+        .ok_or_else(|| anyhow!("bin \"{bin}\" is not linked here and not installed globally"))?;
+    let line = format!("\"{}\"", path.display());
+    let status = spawn_shell(&line, &args[1..], &dir, &context)?;
+    Ok(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+fn project_dir() -> PathBuf {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    crate::config::find_project_root(&cwd).unwrap_or(cwd)
+}
+
+fn find_bin(context: &Context, dir: &Path, name: &str) -> Option<PathBuf> {
+    let local = dir.join("node_modules").join(".bin");
+    // On Windows the `.cmd` launcher is the runnable one; the bare file is the
+    // POSIX shell shim.
+    let candidates: Vec<PathBuf> = if cfg!(windows) {
+        vec![
+            local.join(format!("{name}.cmd")),
+            local.join(name),
+            context.bin_dir.join(format!("{name}.cmd")),
+            context.bin_dir.join(name),
+        ]
+    } else {
+        vec![local.join(name), context.bin_dir.join(name)]
+    };
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
+fn spawn_shell(
+    line: &str,
+    extra: &[String],
+    cwd: &Path,
+    context: &Context,
+) -> Result<std::process::ExitStatus> {
+    let mut command_line = line.to_string();
+    for argument in extra {
+        command_line.push(' ');
+        command_line.push_str(&quote(argument));
+    }
+
+    let mut command = scripts::shell_command(&command_line);
+    command.current_dir(cwd);
+    command.env("PATH", path_with_bins(cwd, context));
+    command.status().context("running command")
+}
+
+fn quote(value: &str) -> String {
+    if value.is_empty() {
+        return "\"\"".to_string();
+    }
+    if value.chars().any(|ch| ch.is_whitespace() || ch == '"') {
+        format!("\"{}\"", value.replace('"', "\\\""))
+    } else {
+        value.to_string()
+    }
+}
+
+fn path_with_bins(project: &Path, context: &Context) -> std::ffi::OsString {
+    util::prepend_path(&[
+        project.join("node_modules").join(".bin"),
+        context.bin_dir.clone(),
+    ])
+}
+
+fn node_version() -> Option<String> {
+    let output = Command::new("node").arg("--version").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+fn print_stats(context: &Context) {
+    let stats = &context.stats;
+    let copied = if stats.copied() > 0 {
+        format!(", {} copied", stats.copied())
+    } else {
+        String::new()
+    };
+    println!(
+        "{} {} downloaded ({}), {} reused from store, {} linked{}",
+        util::dim("summary:"),
+        stats.downloads(),
+        util::human_bytes(stats.bytes()),
+        stats.reused(),
+        stats.linked(),
+        copied
+    );
+}
+
+fn print_help() {
+    println!(
+        "{}
+
+{}
+
+USAGE
+  netc <command> [options]
+
+PROJECT COMMANDS
+  netc init                       create netc.json in the current folder
+  netc add <pkg[@range]>...       install into the shared store and link here
+  netc add -D <pkg>...            same, but save as a dev dependency
+  netc install                    link everything in netc.json (uses the lockfile)
+  netc remove <pkg>...            unlink from this project (add --purge to drop
+                                  the package from the store too)
+  netc list                       show this project's packages
+  netc run <script> [args...]     run a script from netc.json
+  netc exec <bin> [args...]       run a bin linked here or installed globally
+  netc which <bin>                print the path of a bin
+
+MACHINE COMMANDS
+  netc add -g <pkg>...            install a tool once for the whole device
+  netc list -g                    list globally installed tools
+  netc remove -g <pkg>...         remove a global tool
+  netc bin                        print the directory that holds global bins
+  netc store [path|list|prune|verify]
+  netc doctor                     diagnose the store, links and PATH
+
+OPTIONS
+  -g, --global     operate on device-wide tools instead of this project
+  -D, --save-dev   save as devDependency
+      --copy       copy packages instead of linking (last-resort fallback)
+      --offline    never touch the network; fail if something is not cached
+      --ignore-scripts  skip preinstall/install/postinstall scripts
+  -f, --force      re-download and re-extract
+      --home <dir> override the store location (also NETC_HOME)
+      --registry <url>  override the registry (also NETC_REGISTRY)
+
+HOW IT STORES THINGS
+  Every package version is extracted once into
+    {}
+  and projects only get a link ({}) to it, so a package
+  installed by one project is reused by every other project on this machine —
+  including projects on another drive or on a USB stick.
+
+EXAMPLES
+  netc add cowsay
+  npx cowsay \"hello\"   # or: netc exec cowsay hello
+  netc add -g typescript
+  netc doctor",
+        util::bold("netc — install once, use everywhere"),
+        util::dim(&format!("v{VERSION} · device-global package manager")),
+        util::dim("<NETC_HOME>/store/v1/packages"),
+        util::dim("node_modules/<name> → store")
+    );
+}

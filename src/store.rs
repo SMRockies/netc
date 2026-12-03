@@ -1,0 +1,548 @@
+//! The device-global store.
+//!
+//! Layout (inside `store/v1`):
+//!
+//! ```text
+//!   packages/<name>/<version>/            extracted package
+//!   packages/<name>/<version>/node_modules/<dep>   junction to the dep's store dir
+//!   meta/<name>@<version>.json            install record
+//!   cache/<hash>.tgz                      downloaded tarballs
+//! ```
+//!
+//! A package is extracted exactly once per device. Its dependencies are linked
+//! *inside the store*, so Node's normal resolution walks from the package into the
+//! shared dependency copies — no duplication for new projects, ever.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as AnyhowContext, Result};
+use flate2::read::GzDecoder;
+use serde::{Deserialize, Serialize};
+
+use crate::config::Context;
+use crate::link;
+use crate::lock;
+use crate::manifest::LockPackage;
+use crate::registry::{self, VersionMeta};
+use crate::scripts;
+use crate::shim;
+use crate::util;
+
+pub const MARKER: &str = ".netc-package.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PackageMeta {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub integrity: Option<String>,
+    #[serde(default)]
+    pub resolved: Option<String>,
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+    #[serde(default)]
+    pub bin: BTreeMap<String, String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    /// The install-time scripts from the package's own package.json.
+    #[serde(default)]
+    pub scripts: BTreeMap<String, String>,
+    /// Whether those scripts have run. False when the store entry was created with
+    /// `--ignore-scripts`, in which case a later install without the flag runs them.
+    #[serde(default)]
+    pub scripts_run: bool,
+    #[serde(default)]
+    pub installed_at: String,
+}
+
+impl PackageMeta {
+    fn skeleton(name: &str, version: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            version: version.to_string(),
+            integrity: None,
+            resolved: None,
+            dependencies: BTreeMap::new(),
+            bin: BTreeMap::new(),
+            license: None,
+            scripts: BTreeMap::new(),
+            scripts_run: true,
+            installed_at: util::now_secs_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct InstalledPackage {
+    pub name: String,
+    pub version: String,
+    pub dir: PathBuf,
+    pub meta: PackageMeta,
+    pub cached: bool,
+}
+
+pub struct EnsureOptions<'a> {
+    pub locked: Option<&'a BTreeMap<String, LockPackage>>,
+    pub force: bool,
+    pub ancestors: HashSet<String>,
+    pub manifest_hint: Option<VersionMeta>,
+}
+
+impl<'a> EnsureOptions<'a> {
+    pub fn new() -> Self {
+        Self {
+            locked: None,
+            force: false,
+            ancestors: HashSet::new(),
+            manifest_hint: None,
+        }
+    }
+}
+
+impl<'a> Default for EnsureOptions<'a> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn package_dir(context: &Context, name: &str, version: &str) -> PathBuf {
+    let mut path = context.packages_dir.clone();
+    for part in name.split('/') {
+        path.push(part);
+    }
+    path.push(version);
+    path
+}
+
+pub fn meta_path(context: &Context, name: &str, version: &str) -> PathBuf {
+    context
+        .meta_dir
+        .join(format!("{}@{version}.json", name.replace('/', "+")))
+}
+
+pub fn read_meta(context: &Context, name: &str, version: &str) -> Result<Option<PackageMeta>> {
+    util::read_json_opt(&meta_path(context, name, version))
+}
+
+pub fn list_installed(context: &Context) -> Result<Vec<PackageMeta>> {
+    let mut packages = Vec::new();
+    let Ok(entries) = fs::read_dir(&context.meta_dir) else {
+        return Ok(packages);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(Some(meta)) = util::read_json_opt::<PackageMeta>(&path) {
+            packages.push(meta);
+        }
+    }
+    packages.sort_by(|left, right| {
+        left.name
+            .cmp(&right.name)
+            .then_with(|| compare_versions(&left.version, &right.version))
+    });
+    Ok(packages)
+}
+
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    match (
+        semver::Version::parse(left),
+        semver::Version::parse(right),
+    ) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        _ => left.cmp(right),
+    }
+}
+
+/// Makes sure `name@version` exists in the store and returns it.
+pub fn ensure_package(
+    context: &Context,
+    name: &str,
+    version: &str,
+    options: &EnsureOptions,
+) -> Result<InstalledPackage> {
+    let dir = package_dir(context, name, version);
+    let marker = dir.join(MARKER);
+    let key = format!("{name}@{version}");
+
+    if !options.force {
+        if let Some(meta) = read_entry(&marker, name, version)? {
+            if meta.scripts_run || context.ignore_scripts {
+                return Ok(reused(context, name, version, dir, meta));
+            }
+            // The entry is complete but its scripts were skipped earlier. Running them
+            // writes to the store, so take this entry's lock and re-check under it.
+            let lock = lock::FileLock::acquire(&entry_lock(context, name, version), &key)?;
+            if let Some(entry) = finish_entry(context, name, version, &dir, &lock)? {
+                return Ok(entry);
+            }
+        }
+    }
+
+    // A dependency cycle: the directory already exists (we extract in place), so just
+    // point at it instead of recursing forever.
+    if options.ancestors.contains(&key) {
+        fs::create_dir_all(&dir)?;
+        let meta = util::read_json_opt::<PackageMeta>(&marker)?
+            .unwrap_or_else(|| PackageMeta::skeleton(name, version));
+        return Ok(InstalledPackage {
+            name: name.to_string(),
+            version: version.to_string(),
+            dir,
+            meta,
+            cached: true,
+        });
+    }
+
+    let result = install_package(context, name, version, options);
+    if result.is_err() {
+        let _ = util::remove_path(&dir);
+    }
+    result
+}
+
+fn install_package(
+    context: &Context,
+    name: &str,
+    version: &str,
+    options: &EnsureOptions,
+) -> Result<InstalledPackage> {
+    let manifest = match &options.manifest_hint {
+        Some(manifest) => manifest.clone(),
+        None => registry::manifest(context, name, version)?,
+    };
+
+    let locked_dependencies = options
+        .locked
+        .and_then(|locked| locked.get(&format!("{name}@{version}")))
+        .map(|package| package.dependencies.clone());
+
+    let mut all_dependencies: Vec<(String, String, bool)> = Vec::new();
+    for (dependency, range) in &manifest.dependencies {
+        all_dependencies.push((dependency.clone(), range.clone(), false));
+    }
+    for (dependency, range) in &manifest.optional_dependencies {
+        all_dependencies.push((dependency.clone(), range.clone(), true));
+    }
+
+    // Dependencies go first, each under its own entry lock, so this entry's lock is
+    // held only while its own directory is written. Holding a lock across the whole
+    // dependency tree would let two processes deadlock on mutually dependent packages.
+    let mut resolved_dependencies = BTreeMap::new();
+    let mut children = Vec::new();
+
+    for (dependency, range, optional) in all_dependencies {
+        let dependency_version = match locked_dependencies
+            .as_ref()
+            .and_then(|locked| locked.get(&dependency))
+        {
+            Some(locked_version) => locked_version.clone(),
+            None => match registry::resolve(context, &dependency, &range) {
+                Ok((version, _)) => version,
+                Err(error) => {
+                    if optional {
+                        eprintln!(
+                            "{} skipping optional dependency {dependency}: {error}",
+                            util::yellow("netc: warn:")
+                        );
+                        continue;
+                    }
+                    return Err(error).with_context(|| {
+                        format!("resolving dependency {dependency}@{range} of {name}@{version}")
+                    });
+                }
+            },
+        };
+
+        let mut child_options = EnsureOptions {
+            locked: options.locked,
+            force: options.force,
+            ancestors: options.ancestors.clone(),
+            manifest_hint: None,
+        };
+        child_options.ancestors.insert(key_of(name, version));
+
+        let installed = match ensure_package(context, &dependency, &dependency_version, &child_options)
+        {
+            Ok(installed) => installed,
+            Err(error) => {
+                if optional {
+                    eprintln!(
+                        "{} skipping optional dependency {dependency}: {error}",
+                        util::yellow("netc: warn:")
+                    );
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+
+        resolved_dependencies.insert(dependency.clone(), dependency_version);
+        children.push((dependency, installed));
+    }
+
+    let dir = package_dir(context, name, version);
+    let key = key_of(name, version);
+    let _lock = lock::FileLock::acquire(&entry_lock(context, name, version), &key)?;
+
+    // Another process may have finished this entry while its dependencies were being
+    // installed; use that copy instead of extracting over it.
+    if !options.force {
+        if let Some(entry) = finish_entry(context, name, version, &dir, &_lock)? {
+            return Ok(entry);
+        }
+    }
+
+    util::remove_path(&dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+
+    let tarball = registry::tarball(context, &manifest)?;
+    extract(&tarball.path, &dir)
+        .with_context(|| format!("extracting {name}@{version} into the store"))?;
+
+    for (dependency, installed) in &children {
+        let link_path = dir
+            .join("node_modules")
+            .join(dependency.split('/').collect::<PathBuf>());
+        link::create_dir_link(&link_path, &installed.dir, false)?;
+        write_dependency_bins(&dir, installed)?;
+    }
+
+    // The extracted package.json has the full scripts map; the abbreviated registry
+    // metadata does not. Scripts run here, once per version, so their output is part
+    // of the shared store entry.
+    let package_scripts = scripts::package_scripts(&dir)?;
+    let has_scripts = !scripts::install_events(&package_scripts).is_empty();
+    if has_scripts && !context.ignore_scripts {
+        scripts::run_install_scripts(
+            &dir,
+            name,
+            version,
+            &package_scripts,
+            &[context.bin_dir.clone()],
+        )?;
+    }
+
+    let meta = PackageMeta {
+        name: name.to_string(),
+        version: version.to_string(),
+        integrity: manifest.dist.as_ref().and_then(|dist| dist.integrity.clone()),
+        resolved: manifest.dist.as_ref().and_then(|dist| dist.tarball.clone()),
+        dependencies: resolved_dependencies,
+        bin: registry::normalize_bin(name, &manifest.bin),
+        license: manifest
+            .license
+            .as_ref()
+            .and_then(|license| license.as_str().map(|value| value.to_string())),
+        scripts: package_scripts,
+        scripts_run: !has_scripts || !context.ignore_scripts,
+        installed_at: util::now_secs_string(),
+    };
+
+    write_meta(context, &dir, &meta)?;
+
+    Ok(InstalledPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dir,
+        meta,
+        cached: false,
+    })
+}
+
+fn key_of(name: &str, version: &str) -> String {
+    format!("{name}@{version}")
+}
+
+/// The lock file for one package version, so concurrent installs of different packages
+/// do not block each other.
+fn entry_lock(context: &Context, name: &str, version: &str) -> PathBuf {
+    context
+        .store_root
+        .join("locks")
+        .join(format!("{}@{version}.lock", name.replace('/', "+")))
+}
+
+/// Reads a store entry's marker, accepting it only when it describes the version asked
+/// for (half-written or reused directories must not be mistaken for this package).
+fn read_entry(marker: &Path, name: &str, version: &str) -> Result<Option<PackageMeta>> {
+    Ok(util::read_json_opt::<PackageMeta>(marker)?
+        .filter(|meta| meta.name == name && meta.version == version))
+}
+
+/// Returns a cached entry the caller just locked, running its scripts first if a
+/// previous install skipped them. `None` means no complete entry exists (any more), so
+/// the caller has to install it. `_lock` is proof that this process owns the entry's
+/// lock; both callers hold it while this runs.
+fn finish_entry(
+    context: &Context,
+    name: &str,
+    version: &str,
+    dir: &Path,
+    _lock: &lock::FileLock,
+) -> Result<Option<InstalledPackage>> {
+    let Some(mut meta) = read_entry(&dir.join(MARKER), name, version)? else {
+        return Ok(None);
+    };
+    if !meta.scripts_run && !context.ignore_scripts {
+        run_scripts_if_needed(context, dir, &mut meta)?;
+    }
+    Ok(Some(reused(context, name, version, dir.to_path_buf(), meta)))
+}
+
+fn reused(
+    context: &Context,
+    name: &str,
+    version: &str,
+    dir: PathBuf,
+    meta: PackageMeta,
+) -> InstalledPackage {
+    context.stats.reused.set(context.stats.reused.get() + 1);
+    InstalledPackage {
+        name: name.to_string(),
+        version: version.to_string(),
+        dir,
+        meta,
+        cached: true,
+    }
+}
+
+/// Runs the pending lifecycle scripts of a cached store entry and records that they
+/// are done. Used when the entry was created with `--ignore-scripts`.
+fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) -> Result<()> {
+    // Store entries written by older netc versions have no scripts map; recover it
+    // from the extracted package.json so their scripts are not skipped forever.
+    if meta.scripts.is_empty() {
+        meta.scripts = scripts::package_scripts(dir)?;
+    }
+    if !scripts::install_events(&meta.scripts).is_empty() {
+        scripts::run_install_scripts(
+            dir,
+            &meta.name,
+            &meta.version,
+            &meta.scripts,
+            &[context.bin_dir.clone()],
+        )?;
+    }
+    meta.scripts_run = true;
+    write_meta(context, dir, meta)
+}
+
+/// Records a store entry both next to the package and in the `meta` index.
+fn write_meta(context: &Context, dir: &Path, meta: &PackageMeta) -> Result<()> {
+    util::write_json(&dir.join(MARKER), meta)?;
+    util::write_json(&meta_path(context, &meta.name, &meta.version), meta)
+}
+
+/// Exposes a dependency's bins in the store package's own `node_modules/.bin`, so
+/// lifecycle scripts (and code that spawns bins by name) can find them.
+fn write_dependency_bins(package_dir: &Path, dependency: &InstalledPackage) -> Result<()> {
+    if dependency.meta.bin.is_empty() {
+        return Ok(());
+    }
+    let bin_dir = package_dir.join("node_modules").join(".bin");
+    for (bin_name, relative) in &dependency.meta.bin {
+        let script = dependency.dir.join(relative.trim_start_matches("./"));
+        let script_path = util::relative_or_absolute(&bin_dir, &script);
+        shim::write_shim(&bin_dir, bin_name, &script_path)?;
+    }
+    Ok(())
+}
+
+fn extract(tarball: &Path, destination: &Path) -> Result<()> {
+    let file = fs::File::open(tarball)?;
+    let decoder = GzDecoder::new(io::BufReader::new(file));
+    let mut archive = tar::Archive::new(decoder);
+    archive.set_preserve_permissions(false);
+    archive.set_preserve_mtime(false);
+
+    for entry in archive.entries().context("reading tarball entries")? {
+        let mut entry = entry.context("reading tarball entry")?;
+        let path = entry.path().context("reading entry path")?.into_owned();
+
+        // npm tarballs wrap everything in a single "package/" directory. Only
+        // strip that leading component; other layouts (or a missing wrapper)
+        // are extracted as-is so we never silently drop a top-level entry.
+        let components: Vec<_> = path.components().collect();
+        let relative: PathBuf = if components
+            .first()
+            .map(|component| component.as_os_str() == "package")
+            .unwrap_or(false)
+        {
+            components[1..].iter().collect()
+        } else {
+            components.iter().collect()
+        };
+        if relative.as_os_str().is_empty() {
+            continue;
+        }
+
+        let out = destination.join(&relative);
+        if !out.starts_with(destination) {
+            continue; // never escape the package directory
+        }
+
+        let kind = entry.header().entry_type();
+        if kind.is_dir() {
+            fs::create_dir_all(&out)?;
+            continue;
+        }
+        if kind.is_symlink() || kind.is_hard_link() {
+            let _ = entry.unpack(&out);
+            continue;
+        }
+
+        if let Some(parent) = out.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        entry
+            .unpack(&out)
+            .with_context(|| format!("extracting {}", relative.display()))?;
+    }
+
+    Ok(())
+}
+
+pub fn remove_package(context: &Context, name: &str, version: &str) -> Result<()> {
+    util::remove_path(&package_dir(context, name, version))?;
+    util::remove_path(&meta_path(context, name, version))?;
+    Ok(())
+}
+
+/// Removes every stored version of a package (used by `netc remove --purge`).
+pub fn remove_all_versions(context: &Context, name: &str) -> Result<Vec<String>> {
+    let mut removed = Vec::new();
+    for meta in list_installed(context)? {
+        if meta.name != name {
+            continue;
+        }
+        remove_package(context, &meta.name, &meta.version)?;
+        removed.push(meta.version);
+    }
+    Ok(removed)
+}
+
+/// Frees tarballs that are no longer needed; returns (files, bytes).
+pub fn prune_cache(context: &Context) -> Result<(usize, u64)> {
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let Ok(entries) = fs::read_dir(&context.cache_dir) else {
+        return Ok((0, 0));
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Ok(metadata) = entry.metadata() {
+            if metadata.is_file() {
+                bytes += metadata.len();
+                files += 1;
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
+    Ok((files, bytes))
+}

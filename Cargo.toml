@@ -1,0 +1,35 @@
+[package]
+name = "netc"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.74"
+description = "A device-global package manager: install a package once, link it into every project on the machine (works across drives and USB sticks)."
+license = "MIT"
+repository = "https://example.invalid/netc"
+keywords = ["package-manager", "store", "link", "offline", "cli"]
+categories = ["development-tools", "command-line-utilities"]
+
+[lib]
+name = "netc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "netc"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+flate2 = "1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+sha2 = "0.10"
+tar = "0.4"
+ureq = "2"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
