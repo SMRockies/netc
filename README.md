@@ -127,9 +127,12 @@ scripts were skipped, so a later install without the flag runs them then (or pas
 * Transitive dependencies are resolved with semver ranges, then pinned in
   `netc.lock.json`. An install from a lockfile is reproducible and works offline once
   everything is cached (`netc install --offline`).
-* Optional dependencies that fail to resolve are skipped with a warning; peer
-  dependencies are not installed (Node's resolution still finds them if a project
-  depends on them directly).
+* Peer dependencies a package needs but does not depend on (React for React plugins,
+  ESLint for ESLint configs) are installed and linked into that package's own
+  `node_modules`, so Node finds them from the store path. Peers marked optional in
+  `peerDependenciesMeta` are left alone, as are peers a regular dependency of the same
+  package already provides. A peer that cannot be resolved is a warning, not a failed
+  install — relevant for offline installs.
 * Dependencies that declare `os`, `cpu` or `libc` constraints are skipped when they do
   not match this machine, so installing `esbuild` fetches only its own platform binary
   and `fsevents` is ignored on Windows. A required dependency that cannot run here is

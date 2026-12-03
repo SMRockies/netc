@@ -26,6 +26,7 @@ use crate::config::Context;
 use crate::link;
 use crate::lock;
 use crate::manifest::LockPackage;
+use crate::peers;
 use crate::platform;
 use crate::registry::{self, VersionMeta};
 use crate::scripts;
@@ -55,6 +56,10 @@ pub struct PackageMeta {
     /// `--ignore-scripts`, in which case a later install without the flag runs them.
     #[serde(default)]
     pub scripts_run: bool,
+    /// Peer versions linked into this entry. `None` means the entry predates peer
+    /// handling; it is completed the first time it is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub installed_at: String,
 }
@@ -71,6 +76,7 @@ impl PackageMeta {
             license: None,
             scripts: BTreeMap::new(),
             scripts_run: true,
+            peers: Some(BTreeMap::new()),
             installed_at: util::now_secs_string(),
         }
     }
@@ -169,7 +175,12 @@ pub fn ensure_package(
     let key = format!("{name}@{version}");
 
     if !options.force {
-        if let Some(meta) = read_entry(&marker, name, version)? {
+        if let Some(mut meta) = read_entry(&marker, name, version)? {
+            // Entries installed before peers were handled learn about them here.
+            // Skipped inside an ancestor chain so a peer cycle cannot recurse.
+            if meta.peers.is_none() && !options.ancestors.contains(&key) {
+                meta = complete_peers(context, name, version, &dir, &meta, options)?;
+            }
             if meta.scripts_run || context.ignore_scripts {
                 return Ok(reused(context, name, version, dir, meta));
             }
@@ -215,10 +226,7 @@ fn install_package(
         None => registry::manifest(context, name, version)?,
     };
 
-    let locked_dependencies = options
-        .locked
-        .and_then(|locked| locked.get(&format!("{name}@{version}")))
-        .map(|package| package.dependencies.clone());
+    let locked_dependencies = locked_versions(options, name, version);
 
     let mut all_dependencies: Vec<(String, String, bool)> = Vec::new();
     for (dependency, range) in &manifest.dependencies {
@@ -306,6 +314,21 @@ fn install_package(
         children.push((dependency, installed));
     }
 
+    // Peers install like dependencies, but only when this package does not already get
+    // that name from a regular dependency of its own.
+    let (peer_children, installed_peers) = install_peers(
+        context,
+        &key_of(name, version),
+        &peers::PeerRequirements::from(&manifest),
+        &resolved_dependencies,
+        locked_dependencies.as_ref(),
+        options,
+    )?;
+    for (peer, installed) in peer_children {
+        resolved_dependencies.insert(peer.clone(), installed.version.clone());
+        children.push((peer, installed));
+    }
+
     let dir = package_dir(context, name, version);
     let key = key_of(name, version);
     let _lock = lock::FileLock::acquire(&entry_lock(context, name, version), &key)?;
@@ -364,6 +387,7 @@ fn install_package(
             .and_then(|license| license.as_str().map(|value| value.to_string())),
         scripts: package_scripts,
         scripts_run: !has_scripts || !context.ignore_scripts,
+        peers: Some(installed_peers),
         installed_at: util::now_secs_string(),
     };
 
@@ -380,6 +404,118 @@ fn install_package(
 
 fn key_of(name: &str, version: &str) -> String {
     format!("{name}@{version}")
+}
+
+/// The dependency versions the lockfile pins for one package.
+fn locked_versions(
+    options: &EnsureOptions,
+    name: &str,
+    version: &str,
+) -> Option<BTreeMap<String, String>> {
+    options
+        .locked
+        .and_then(|locked| locked.get(&key_of(name, version)))
+        .map(|package| package.dependencies.clone())
+}
+
+/// Peers installed for one entry: each one's package, plus the name → version map that
+/// is recorded in its meta.
+type PeerInstall = (Vec<(String, InstalledPackage)>, BTreeMap<String, String>);
+
+/// Installs a package's missing peers and returns them for linking, together with the
+/// map recorded in its meta. A peer that cannot be resolved is a warning, not a failed
+/// install: peers are advisory and offline installs must still work.
+fn install_peers(
+    context: &Context,
+    parent: &str,
+    requirements: &peers::PeerRequirements,
+    provided: &BTreeMap<String, String>,
+    locked: Option<&BTreeMap<String, String>>,
+    options: &EnsureOptions,
+) -> Result<PeerInstall> {
+    let mut children = Vec::new();
+    let mut installed_versions = BTreeMap::new();
+
+    for (peer, range) in peers::required(requirements, provided) {
+        let version = match locked.and_then(|locked| locked.get(&peer)) {
+            Some(version) => version.clone(),
+            None => match registry::resolve(context, &peer, &range) {
+                Ok((version, _)) => version,
+                Err(error) => {
+                    eprintln!(
+                        "{} could not resolve peer {peer}@{range} of {parent}: {error}",
+                        util::yellow("netc: warn:")
+                    );
+                    continue;
+                }
+            },
+        };
+
+        let mut child_options = EnsureOptions {
+            locked: options.locked,
+            force: options.force,
+            ancestors: options.ancestors.clone(),
+            manifest_hint: None,
+        };
+        child_options.ancestors.insert(parent.to_string());
+
+        match ensure_package(context, &peer, &version, &child_options) {
+            Ok(installed) => {
+                installed_versions.insert(peer.clone(), installed.version.clone());
+                children.push((peer, installed));
+            }
+            Err(error) => {
+                eprintln!(
+                    "{} could not install peer {peer}@{version} of {parent}: {error}",
+                    util::yellow("netc: warn:")
+                );
+            }
+        }
+    }
+
+    Ok((children, installed_versions))
+}
+
+/// Completes a store entry created before peers were installed: reads its package.json,
+/// installs the missing peers, then links them into the entry under its lock. Peers are
+/// installed without holding the lock so this cannot deadlock with another install.
+fn complete_peers(
+    context: &Context,
+    name: &str,
+    version: &str,
+    dir: &Path,
+    meta: &PackageMeta,
+    options: &EnsureOptions,
+) -> Result<PackageMeta> {
+    let requirements = peers::PeerRequirements::from_package(dir)?;
+    let (children, installed_peers) = install_peers(
+        context,
+        &key_of(name, version),
+        &requirements,
+        &meta.dependencies,
+        locked_versions(options, name, version).as_ref(),
+        options,
+    )?;
+
+    let lock =
+        lock::FileLock::acquire(&entry_lock(context, name, version), &key_of(name, version))?;
+    let mut updated = read_entry(&dir.join(MARKER), name, version)?.unwrap_or_else(|| meta.clone());
+    if updated.peers.is_none() {
+        for (dependency, installed) in &children {
+            let link_path = dir
+                .join("node_modules")
+                .join(dependency.split('/').collect::<PathBuf>());
+            link::create_dir_link(&link_path, &installed.dir, false)?;
+            write_dependency_bins(dir, installed)?;
+            updated
+                .dependencies
+                .insert(dependency.clone(), installed.version.clone());
+        }
+        updated.peers = Some(installed_peers);
+        write_meta(context, dir, &updated)?;
+    }
+    drop(lock);
+    Ok(updated)
 }
 
 /// The lock file for one package version, so concurrent installs of different packages

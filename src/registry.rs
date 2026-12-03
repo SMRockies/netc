@@ -37,6 +37,8 @@ pub struct VersionMeta {
     pub optional_dependencies: BTreeMap<String, String>,
     #[serde(default, rename = "peerDependencies")]
     pub peer_dependencies: BTreeMap<String, String>,
+    #[serde(default, rename = "peerDependenciesMeta")]
+    pub peer_dependencies_meta: BTreeMap<String, PeerMeta>,
     #[serde(default)]
     pub os: Vec<String>,
     #[serde(default)]
@@ -51,6 +53,12 @@ pub struct VersionMeta {
     pub dist: Option<Dist>,
     #[serde(default)]
     pub deprecated: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct PeerMeta {
+    #[serde(default)]
+    pub optional: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

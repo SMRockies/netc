@@ -23,6 +23,7 @@ pub mod installer;
 pub mod link;
 pub mod lock;
 pub mod manifest;
+pub mod peers;
 pub mod platform;
 pub mod registry;
 pub mod scripts;
