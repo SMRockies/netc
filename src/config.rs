@@ -1,6 +1,8 @@
 //! Where the device store lives and how a run is configured.
 
+use serde::{Deserialize, Serialize};
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -82,7 +84,7 @@ impl Context {
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "https://registry.npmjs.org".to_string()),
             offline: offline || std::env::var_os("NETC_OFFLINE").is_some(),
-            ignore_scripts: std::env::var_os("NETC_IGNORE_SCRIPTS").is_some(),
+            ignore_scripts: true,
             force,
             stats: Stats::default(),
             store_root,
@@ -183,4 +185,53 @@ pub fn find_project_root(start: &Path) -> Option<PathBuf> {
             return None;
         }
     }
+}
+
+/// Path to the per-device approvals file.
+fn approved_path(context: &Context) -> PathBuf {
+    context.home.join("approved.json")
+}
+
+/// Load the approvals map from disk.
+pub fn load_approvals(context: &Context) -> BTreeMap<String, ApprovalEntry> {
+    if let Ok(data) = std::fs::read_to_string(&approved_path(context)) {
+        match serde_json::from_str::<BTreeMap<String, ApprovalEntry>>(&data) {
+            Ok(map) => map,
+            Err(_) => BTreeMap::new(),
+        }
+    } else {
+        BTreeMap::new()
+    }
+}
+
+/// Save the approvals map to disk.
+pub fn save_approvals(
+    context: &Context,
+    approvals: &BTreeMap<String, ApprovalEntry>,
+) -> Result<()> {
+    let data = serde_json::to_string_pretty(approvals)?;
+    std::fs::write(&approved_path(context), data)?;
+    Ok(())
+}
+
+/// An approval entry for a package name@version.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApprovalEntry {
+    /// The package integrity hash (from the tarball).
+    pub integrity: String,
+    /// Current status: pending, approved, or denied.
+    pub status: ApprovalStatus,
+    /// When it was approved (epoch seconds), or 0 if pending.
+    pub approved_at: i64,
+}
+
+/// Package approval status.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ApprovalStatus {
+    /// Waiting for user decision.
+    Pending,
+    /// Approved for installation.
+    Approved,
+    /// Explicitly denied.
+    Denied,
 }

@@ -133,6 +133,15 @@ pub fn now_secs_string() -> String {
     secs.to_string()
 }
 
+/// Get current time as epoch seconds i64.
+pub fn now_secs_i64() -> i64 {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or(std::time::Duration::ZERO)
+        .as_secs() as i64;
+    secs
+}
+
 /// Prepends `entries` to the process `PATH`.
 pub fn prepend_path(entries: &[PathBuf]) -> std::ffi::OsString {
     let mut paths = entries.to_vec();

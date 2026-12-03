@@ -125,6 +125,7 @@ pub fn run(args: Vec<String>) -> Result<u8> {
         }
         "store" => command_store(&context, &params),
         "doctor" => command_doctor(&context),
+        "approve-builds" => command_approve_builds(&context, &params),
         other => bail!("unknown command \"{other}\" (run `netc help`)"),
     }
 }
@@ -366,6 +367,57 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
         }
         other => bail!("unknown store command \"{other}\" (try path, list, prune, verify)"),
     }
+}
+
+fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
+    let mut approvals = crate::config::load_approvals(context);
+    let pending: Vec<(&String, &crate::config::ApprovalEntry)> = approvals
+        .iter()
+        .filter(|(_, entry)| entry.status == crate::config::ApprovalStatus::Pending)
+        .collect();
+
+    if params.is_empty() {
+        if pending.is_empty() {
+            println!("No pending package approvals.");
+            return Ok(0);
+        }
+        println!("Pending package approvals:");
+        for (key, entry) in &pending {
+            println!("  {} (integrity: {})", key, entry.integrity);
+        }
+        return Ok(0);
+    }
+
+    let action = params[0].to_lowercase();
+    let key = if params.len() > 1 {
+        params[1].clone()
+    } else {
+        params[0].clone()
+    };
+
+    match action.as_str() {
+        "approve" => {
+            if let Some(entry) = approvals.get_mut(&key) {
+                entry.status = crate::config::ApprovalStatus::Approved;
+                entry.approved_at = util::now_secs_i64();
+                crate::config::save_approvals(context, &approvals)?;
+                println!("Approved: {key}");
+            } else {
+                eprintln!("{key} is not a pending approval entry.");
+            }
+        }
+        "deny" => {
+            if let Some(entry) = approvals.get_mut(&key) {
+                entry.status = crate::config::ApprovalStatus::Denied;
+                crate::config::save_approvals(context, &approvals)?;
+                println!("Denied: {key}");
+            } else {
+                eprintln!("{key} is not a pending approval entry.");
+            }
+        }
+        _ => bail!("unknown action {action}, use \"approve\" or \"deny\""),
+    }
+    Ok(0)
 }
 
 fn command_doctor(context: &Context) -> Result<u8> {
