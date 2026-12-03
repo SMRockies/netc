@@ -87,7 +87,8 @@ Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`, `NETC_IGNOR
     packages\<name>\<version>\   extracted package
       node_modules\<dep>        junction to another stored package
     meta\<name>@<version>.json  install record (deps, bins, integrity)
-    locks\<name>@<version>.lock  held while an entry is extracted or built
+    locks\<name>@<version>.lock  OS-locked while an entry is staged
+    tmp\                        staging area for installs in progress
   bin\                          shims for `netc add -g` tools
   global.json                   globally installed tools
 ```
@@ -149,8 +150,10 @@ scripts were skipped, so a later install without the flag runs them then (or pas
   `netc.json`; `netc add` runs `postinstall` after linking.
 * The store is per machine, not per drive: a USB stick moved to a different computer
   will reuse that computer's store, and install anything missing there.
-* Two netc processes can safely install at the same time: each store entry is locked
-  while it is extracted and while its install scripts run, so the same package is never
-  written by two processes at once. The owner refreshes its lock while it works, so a
-  slow download or a long native build is not mistaken for a crash; a lock that has not
-  been refreshed for a minute (a crashed process) is reclaimed.
+* Two netc processes can safely install at the same time: each store entry is guarded
+  by an OS file lock (`flock` on Unix, `LockFileEx` on Windows) while it is built, and
+  the kernel releases that lock when the process dies. The lock files stay in `locks\`;
+  deleting them would let two processes lock different files of the same name.
+* An entry is extracted, linked and built in `tmp\` and only moved into `packages\`
+  once it is complete, so an interrupted install never leaves a half-written package
+  behind for another project to link to.

@@ -341,34 +341,58 @@ fn install_package(
         }
     }
 
-    util::remove_path(&dir)?;
-    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    // Build the entry in a staging directory and move it into place only when it is
+    // complete, so an interrupted install can never leave a half-written package that
+    // another project might link to.
+    let staging = context.tmp_dir.join(format!(
+        "{}-{}.stage",
+        key.replace('/', "+"),
+        std::process::id()
+    ));
+    let mut staged = StagingDir::new(staging.clone());
+    util::remove_path(&staging)?;
+    fs::create_dir_all(&staging).with_context(|| format!("creating {}", staging.display()))?;
 
     let tarball = registry::tarball(context, &manifest)?;
-    extract(&tarball.path, &dir)
+    extract(&tarball.path, &staging)
         .with_context(|| format!("extracting {name}@{version} into the store"))?;
 
     for (dependency, installed) in &children {
-        let link_path = dir
+        let link_path = staging
             .join("node_modules")
             .join(dependency.split('/').collect::<PathBuf>());
         link::create_dir_link(&link_path, &installed.dir, false)?;
-        write_dependency_bins(&dir, installed)?;
+        write_dependency_bins(&staging, installed)?;
     }
 
     // The extracted package.json has the full scripts map; the abbreviated registry
     // metadata does not. Scripts run here, once per version, so their output is part
     // of the shared store entry.
-    let package_scripts = scripts::package_scripts(&dir)?;
+    let package_scripts = scripts::package_scripts(&staging)?;
     let has_scripts = !scripts::install_events(&package_scripts).is_empty();
     if has_scripts && !context.ignore_scripts {
         scripts::run_install_scripts(
-            &dir,
+            &staging,
             name,
             version,
             &package_scripts,
             std::slice::from_ref(&context.bin_dir),
         )?;
+    }
+
+    util::remove_path(&dir)?;
+    fs::rename(&staging, &dir).with_context(|| {
+        format!(
+            "moving staged {name}@{version} from {} into the store",
+            staging.display()
+        )
+    })?;
+    staged.keep();
+
+    // The dependency bins were written relative to the staging path; write them again
+    // for the entry's final location.
+    for (_, installed) in &children {
+        write_dependency_bins(&dir, installed)?;
     }
 
     let meta = PackageMeta {
@@ -404,6 +428,88 @@ fn install_package(
 
 fn key_of(name: &str, version: &str) -> String {
     format!("{name}@{version}")
+}
+
+/// Removes a staging directory unless it was successfully moved into the store.
+struct StagingDir(Option<PathBuf>);
+
+impl StagingDir {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    /// Keeps the directory: it has been renamed into the store.
+    fn keep(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for StagingDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = util::remove_path(&path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("netc-staging-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn staging_directory_is_removed_when_not_published() {
+        let path = temp_path("drop");
+        let _ = util::remove_path(&path);
+        fs::create_dir_all(&path).unwrap();
+        {
+            let _staged = StagingDir::new(path.clone());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn published_staging_directory_is_kept() {
+        let path = temp_path("keep");
+        let _ = util::remove_path(&path);
+        fs::create_dir_all(&path).unwrap();
+        {
+            let mut staged = StagingDir::new(path.clone());
+            staged.keep();
+        }
+        assert!(path.exists());
+        let _ = util::remove_path(&path);
+    }
+}
+
+/// Runs the pending lifecycle scripts of a cached store entry and records that they
+/// are done. Used when the entry was created with `--ignore-scripts`.
+fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) -> Result<()> {
+    // Store entries written by older netc versions have no scripts map; recover it
+    // from the extracted package.json so their scripts are not skipped forever.
+    if meta.scripts.is_empty() {
+        meta.scripts = scripts::package_scripts(dir)?;
+    }
+    if !scripts::install_events(&meta.scripts).is_empty() {
+        scripts::run_install_scripts(
+            dir,
+            &meta.name,
+            &meta.version,
+            &meta.scripts,
+            std::slice::from_ref(&context.bin_dir),
+        )?;
+    }
+    meta.scripts_run = true;
+    write_meta(context, dir, meta)
+}
+
+/// Records a store entry both next to the package and in the `meta` index.
+fn write_meta(context: &Context, dir: &Path, meta: &PackageMeta) -> Result<()> {
+    util::write_json(&dir.join(MARKER), meta)?;
+    util::write_json(&meta_path(context, &meta.name, &meta.version), meta)
 }
 
 /// The dependency versions the lockfile pins for one package.
@@ -579,30 +685,6 @@ fn reused(
 
 /// Runs the pending lifecycle scripts of a cached store entry and records that they
 /// are done. Used when the entry was created with `--ignore-scripts`.
-fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) -> Result<()> {
-    // Store entries written by older netc versions have no scripts map; recover it
-    // from the extracted package.json so their scripts are not skipped forever.
-    if meta.scripts.is_empty() {
-        meta.scripts = scripts::package_scripts(dir)?;
-    }
-    if !scripts::install_events(&meta.scripts).is_empty() {
-        scripts::run_install_scripts(
-            dir,
-            &meta.name,
-            &meta.version,
-            &meta.scripts,
-            std::slice::from_ref(&context.bin_dir),
-        )?;
-    }
-    meta.scripts_run = true;
-    write_meta(context, dir, meta)
-}
-
-/// Records a store entry both next to the package and in the `meta` index.
-fn write_meta(context: &Context, dir: &Path, meta: &PackageMeta) -> Result<()> {
-    util::write_json(&dir.join(MARKER), meta)?;
-    util::write_json(&meta_path(context, &meta.name, &meta.version), meta)
-}
 
 /// Exposes a dependency's bins in the store package's own `node_modules/.bin`, so
 /// lifecycle scripts (and code that spawns bins by name) can find them.
