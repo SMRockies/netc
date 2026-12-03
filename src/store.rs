@@ -26,6 +26,7 @@ use crate::config::Context;
 use crate::link;
 use crate::lock;
 use crate::manifest::LockPackage;
+use crate::platform;
 use crate::registry::{self, VersionMeta};
 use crate::scripts;
 use crate::shim;
@@ -234,13 +235,13 @@ fn install_package(
     let mut children = Vec::new();
 
     for (dependency, range, optional) in all_dependencies {
-        let dependency_version = match locked_dependencies
+        let (dependency_version, resolved_meta) = match locked_dependencies
             .as_ref()
             .and_then(|locked| locked.get(&dependency))
         {
-            Some(locked_version) => locked_version.clone(),
+            Some(locked_version) => (locked_version.clone(), None),
             None => match registry::resolve(context, &dependency, &range) {
-                Ok((version, _)) => version,
+                Ok((version, meta)) => (version, Some(meta)),
                 Err(error) => {
                     if optional {
                         eprintln!(
@@ -255,6 +256,28 @@ fn install_package(
                 }
             },
         };
+
+        // Skip dependencies that cannot run on this machine (esbuild's other-platform
+        // binaries, fsevents on Windows, ...). A version already in the store is kept:
+        // it was installed for this machine and other projects may link to it.
+        if read_meta(context, &dependency, &dependency_version)?.is_none() {
+            let meta = match resolved_meta {
+                Some(meta) => Some(meta),
+                None => registry::manifest(context, &dependency, &dependency_version).ok(),
+            };
+            if let Some(meta) = meta {
+                let constraints = platform::Constraints::from(&meta);
+                if let Some(reason) = constraints.mismatch(&platform::current_target()) {
+                    if !optional {
+                        eprintln!(
+                            "{} skipping {dependency}@{dependency_version}: needs {reason}",
+                            util::yellow("netc: warn:")
+                        );
+                    }
+                    continue;
+                }
+            }
+        }
 
         let mut child_options = EnsureOptions {
             locked: options.locked,

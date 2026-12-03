@@ -74,7 +74,8 @@ C:\Users\<you>\AppData\Local\netc\bin
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
-Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`, `NETC_IGNORE_SCRIPTS`.
+Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`, `NETC_IGNORE_SCRIPTS`,
+`NETC_LIBC` (`glibc` or `musl`, overrides libc detection on Linux).
 
 ## On-disk layout
 
@@ -129,6 +130,11 @@ scripts were skipped, so a later install without the flag runs them then (or pas
 * Optional dependencies that fail to resolve are skipped with a warning; peer
   dependencies are not installed (Node's resolution still finds them if a project
   depends on them directly).
+* Dependencies that declare `os`, `cpu` or `libc` constraints are skipped when they do
+  not match this machine, so installing `esbuild` fetches only its own platform binary
+  and `fsevents` is ignored on Windows. A required dependency that cannot run here is
+  skipped with a warning rather than failing the install. On Linux the C library is
+  detected from the musl loader unless `NETC_LIBC` says otherwise.
 * Lifecycle scripts (`preinstall`, `install`, `postinstall`) run **once per package
   version**, inside that package's directory in the store, so a native build is shared
   by every project like the rest of the package. They get npm's environment

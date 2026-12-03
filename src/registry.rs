@@ -38,6 +38,12 @@ pub struct VersionMeta {
     #[serde(default, rename = "peerDependencies")]
     pub peer_dependencies: BTreeMap<String, String>,
     #[serde(default)]
+    pub os: Vec<String>,
+    #[serde(default)]
+    pub cpu: Vec<String>,
+    #[serde(default)]
+    pub libc: Vec<String>,
+    #[serde(default)]
     pub bin: Option<BinField>,
     #[serde(default)]
     pub license: Option<serde_json::Value>,
