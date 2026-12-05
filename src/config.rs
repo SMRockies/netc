@@ -7,8 +7,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+use sha2::{Digest, Sha256};
 
-use crate::manifest::{Lockfile, MANIFEST_FILE};
+use crate::manifest::{Lockfile, Manifest, MANIFEST_FILE};
 use crate::util;
 
 pub const STORE_VERSION: &str = "v1";
@@ -279,35 +280,72 @@ pub fn record_pending_approval(
     save_approvals(context, &approvals)
 }
 
-/// Whether a project may run the `preinstall`/`postinstall` scripts from its own
+/// The lifecycle events a project runs from its own `netc.json`.
+const PROJECT_EVENTS: [&str; 3] = ["preinstall", "install", "postinstall"];
+
+/// Fingerprint of the scripts a project approval covers, so an approval granted for one
+/// script body does not carry over to an edited one.
+pub fn project_scripts_hash(project: &Manifest) -> String {
+    let mut hasher = Sha256::new();
+    for event in PROJECT_EVENTS {
+        let body = project.scripts.get(event).map(String::as_str).unwrap_or("");
+        hasher.update(event.as_bytes());
+        hasher.update([0u8]);
+        hasher.update(body.as_bytes());
+        hasher.update([0u8]);
+    }
+    util::to_hex(&hasher.finalize())
+}
+
+/// Whether a project may run `preinstall`/`install`/`postinstall` from its own
 /// `netc.json`. Keyed by the resolved project path rather than `name@version`: two
 /// checkouts that both declare `0.0.0` hold different code, so approving one must not
-/// unlock the other.
-pub fn project_scripts_approved(context: &Context, project_root: &Path) -> bool {
+/// unlock the other. The approval is pinned to the scripts' fingerprint, so editing them
+/// loses it.
+pub fn project_scripts_approved(
+    context: &Context,
+    project_root: &Path,
+    project: &Manifest,
+) -> bool {
+    let hash = project_scripts_hash(project);
     load_approvals(context)
         .get(&project_key(project_root))
-        .map(|entry| entry.status == ApprovalStatus::Approved)
+        .map(|entry| entry.status == ApprovalStatus::Approved && entry.integrity == hash)
         .unwrap_or(false)
 }
 
 /// Files a `Pending` entry for a project whose own scripts were skipped, so
-/// `netc approve-builds` can list its path. A decision already recorded for the path
-/// stands.
-pub fn record_pending_project(context: &Context, project_root: &Path) -> Result<()> {
+/// `netc approve-builds` can list its path. A decision already recorded for the same
+/// scripts stands; edited scripts go back to pending.
+pub fn record_pending_project(
+    context: &Context,
+    project_root: &Path,
+    project: &Manifest,
+) -> Result<()> {
     let key = project_key(project_root);
+    let hash = project_scripts_hash(project);
     let mut approvals = load_approvals(context);
-    if approvals.contains_key(&key) {
-        return Ok(());
+    match approvals.get_mut(&key) {
+        // Same scripts: the recorded decision still applies.
+        Some(entry) if entry.integrity == hash => return Ok(()),
+        // The scripts changed, so the earlier decision was about other code.
+        Some(entry) => {
+            entry.integrity = hash;
+            entry.status = ApprovalStatus::Pending;
+            entry.approved_at = 0;
+        }
+        None => {
+            approvals.insert(
+                key,
+                ApprovalEntry {
+                    integrity: hash,
+                    status: ApprovalStatus::Pending,
+                    approved_at: 0,
+                    project: true,
+                },
+            );
+        }
     }
-    approvals.insert(
-        key,
-        ApprovalEntry {
-            integrity: String::new(),
-            status: ApprovalStatus::Pending,
-            approved_at: 0,
-            project: true,
-        },
-    );
     save_approvals(context, &approvals)
 }
 
@@ -492,6 +530,21 @@ mod tests {
         dir
     }
 
+    fn project_manifest(postinstall: &str) -> Manifest {
+        let mut scripts = BTreeMap::new();
+        scripts.insert("postinstall".to_string(), postinstall.to_string());
+        Manifest {
+            name: "demo".to_string(),
+            version: "0.0.0".to_string(),
+            private: true,
+            description: None,
+            dependencies: BTreeMap::new(),
+            dev_dependencies: BTreeMap::new(),
+            scripts,
+            extra: BTreeMap::new(),
+        }
+    }
+
     fn lockfile(packages: &[(&str, &str)]) -> Lockfile {
         let mut map = BTreeMap::new();
         for (name, version) in packages {
@@ -650,21 +703,65 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_projects_scripts_goes_back_to_pending() {
+        let context = test_context("project-scripts-edit");
+        let dir = project("edited-scripts");
+        let original = project_manifest("echo first");
+
+        record_pending_project(&context, &dir, &original).unwrap();
+        decide(&context, &project_key(&dir), ApprovalStatus::Approved);
+        assert!(project_scripts_approved(&context, &dir, &original));
+
+        // Installing again with the same scripts keeps the decision.
+        record_pending_project(&context, &dir, &original).unwrap();
+        assert!(project_scripts_approved(&context, &dir, &original));
+
+        // An edited postinstall is not covered by the approval.
+        let edited = project_manifest("echo second");
+        assert_ne!(
+            project_scripts_hash(&original),
+            project_scripts_hash(&edited)
+        );
+        assert!(!project_scripts_approved(&context, &dir, &edited));
+        record_pending_project(&context, &dir, &edited).unwrap();
+        assert_eq!(
+            load_approvals(&context)[&project_key(&dir)].status,
+            ApprovalStatus::Pending
+        );
+        assert!(!project_scripts_approved(&context, &dir, &edited));
+
+        // Re-approving covers the new script.
+        decide(&context, &project_key(&dir), ApprovalStatus::Approved);
+        assert!(project_scripts_approved(&context, &dir, &edited));
+
+        // `netc run` helpers are not part of the approval.
+        let mut with_helper = edited.clone();
+        with_helper
+            .scripts
+            .insert("test".to_string(), "echo test".to_string());
+        assert!(project_scripts_approved(&context, &dir, &with_helper));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+
+    #[test]
     fn project_scripts_gate_per_project_path_so_clones_are_independent() {
         let context = test_context("project-paths");
         // Two checkouts whose netc.json declares the same name and version, as two
         // clones of one repo would.
         let first = project("clone-a");
         let second = project("clone-b");
+        let scripts = project_manifest("echo build");
         assert_ne!(project_key(&first), project_key(&second));
 
-        assert!(!project_scripts_approved(&context, &first));
-        assert!(!project_scripts_approved(&context, &second));
+        assert!(!project_scripts_approved(&context, &first, &scripts));
+        assert!(!project_scripts_approved(&context, &second, &scripts));
 
-        record_pending_project(&context, &first).unwrap();
-        record_pending_project(&context, &second).unwrap();
+        record_pending_project(&context, &first, &scripts).unwrap();
+        record_pending_project(&context, &second, &scripts).unwrap();
         assert_eq!(load_approvals(&context).len(), 2);
-        assert!(!project_scripts_approved(&context, &first));
+        assert!(!project_scripts_approved(&context, &first, &scripts));
         // Flagged so `netc approve-builds` can say what the entry covers.
         assert!(load_approvals(&context)[&project_key(&first)].project);
 
@@ -674,16 +771,16 @@ mod tests {
 
         // Approving the first checkout leaves the second locked.
         decide(&context, &project_key(&first), ApprovalStatus::Approved);
-        assert!(project_scripts_approved(&context, &first));
-        assert!(!project_scripts_approved(&context, &second));
+        assert!(project_scripts_approved(&context, &first, &scripts));
+        assert!(!project_scripts_approved(&context, &second, &scripts));
 
         // A later skip re-files the pending entry without clearing the approval.
-        record_pending_project(&context, &first).unwrap();
-        assert!(project_scripts_approved(&context, &first));
-        assert!(!project_scripts_approved(&context, &second));
+        record_pending_project(&context, &first, &scripts).unwrap();
+        assert!(project_scripts_approved(&context, &first, &scripts));
+        assert!(!project_scripts_approved(&context, &second, &scripts));
 
         decide(&context, &project_key(&second), ApprovalStatus::Approved);
-        assert!(project_scripts_approved(&context, &second));
+        assert!(project_scripts_approved(&context, &second, &scripts));
 
         let _ = std::fs::remove_dir_all(&first);
         let _ = std::fs::remove_dir_all(&second);
@@ -747,7 +844,8 @@ mod tests {
 /// project's own `netc.json` scripts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalEntry {
-    /// The package integrity hash (from the tarball); empty for project entries.
+    /// The package's tarball integrity, or for a project entry the fingerprint of its
+    /// gated lifecycle scripts.
     pub integrity: String,
     /// Current status: pending, approved, or denied.
     pub status: ApprovalStatus,

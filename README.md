@@ -140,7 +140,8 @@ netc approve-builds deny express@5.1.0     # mark denied
 Decisions live in `approved.json` in the netc home and are per device, so a build you
 approve once is trusted by every project that installs it. A project's own scripts are
 approved by its resolved path instead, which unlocks the `preinstall` and `postinstall`
-scripts in that checkout's `netc.json` and nothing else.
+scripts in that checkout's `netc.json` and nothing else; editing those scripts needs a
+fresh approval.
 
 ## Behaviour notes
 
@@ -170,6 +171,8 @@ scripts in that checkout's `netc.json` and nothing else.
   same way, but keyed by the project path: they run once that checkout is approved, and
   appear in `netc approve-builds` on the first install. Two clones that declare the same
   `name` and `version` approve separately, so approving one never unlocks the other.
+  Editing `preinstall`, `install` or `postinstall` files the approval back to pending, so
+  a change that arrives with a `git pull` runs only after you approve it again.
   `--ignore-scripts` skips them, and `netc run <script>` runs any script on request
   without an approval.
 * The store is per machine, not per drive: a USB stick moved to a different computer

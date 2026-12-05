@@ -305,9 +305,9 @@ pub fn install_project(context: &Context, dir: &Path, copy: bool) -> Result<Vec<
 }
 
 /// Runs a project-level lifecycle event (`preinstall`/`postinstall`) from netc.json. The
-/// project's own scripts are gated like a package's, but keyed by the project path: they
-/// run only once this checkout is approved, and are filed as pending the first time they
-/// are skipped.
+/// project's own scripts are gated like a package's, but keyed by the project path and
+/// pinned to their content: they run only once this checkout's scripts are approved, and
+/// editing them files the approval back to pending.
 fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &str) -> Result<()> {
     if context.ignore_scripts {
         return Ok(());
@@ -320,8 +320,8 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
     if !has_event {
         return Ok(());
     }
-    if !config::project_scripts_approved(context, dir) {
-        let _ = config::record_pending_project(context, dir);
+    if !config::project_scripts_approved(context, dir, project) {
+        let _ = config::record_pending_project(context, dir, project);
         return Ok(());
     }
     let name = if project.name.is_empty() {
