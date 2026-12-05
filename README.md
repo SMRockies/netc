@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds` | list builds awaiting a decision; `approve` / `deny <key>` records one |
+| `netc approve-builds` | list builds awaiting a decision; `approve` / `deny` takes a list number or key |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -133,8 +133,9 @@ skipped is completed later instead of being downloaded again.
 
 ```console
 netc approve-builds                        # list entries that are still pending
-netc approve-builds approve express@5.1.0  # mark approved
-netc approve-builds deny express@5.1.0     # mark denied
+netc approve-builds approve 1              # mark the first listed entry approved
+netc approve-builds approve express@5.1.0  # or name the entry directly
+netc approve-builds deny 2                 # mark the second listed entry denied
 ```
 
 Decisions live in `approved.json` in the netc home and are per device, so a build you

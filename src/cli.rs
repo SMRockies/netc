@@ -405,6 +405,24 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
     }
 }
 
+/// Resolves the `approve`/`deny` argument: a number in the printed list picks that
+/// pending entry (so a project path need not be pasted), anything else is a literal key.
+fn resolve_approval_key(
+    pending: &[(&String, &crate::config::ApprovalEntry)],
+    argument: &str,
+) -> Result<String> {
+    if let Ok(number) = argument.parse::<usize>() {
+        if let Some((key, _)) = pending.get(number.wrapping_sub(1)) {
+            return Ok(key.to_string());
+        }
+        bail!(
+            "there is no pending approval {number}; run `netc approve-builds` to see the \
+             numbered list (or pass an entry key)"
+        );
+    }
+    Ok(argument.to_string())
+}
+
 fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
     let mut approvals = crate::config::load_approvals(context);
     let pending: Vec<(&String, &crate::config::ApprovalEntry)> = approvals
@@ -418,46 +436,46 @@ fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
             return Ok(0);
         }
         println!("Pending approvals:");
-        for (key, entry) in &pending {
+        for (index, (key, entry)) in pending.iter().enumerate() {
+            let number = index + 1;
             if entry.project {
                 // Keyed by the project path: these are the project's own netc.json
                 // scripts, not a package tarball.
-                println!("  {key} {}", util::dim("(project scripts)"));
+                println!("  [{number}] {key} {}", util::dim("(project scripts)"));
             } else if entry.integrity.is_empty() {
-                println!("  {key}");
+                println!("  [{number}] {key}");
             } else {
-                println!("  {} (integrity: {})", key, entry.integrity);
+                println!("  [{number}] {key} (integrity: {})", entry.integrity);
             }
         }
         return Ok(0);
     }
 
     let action = params[0].to_lowercase();
-    let key = if params.len() > 1 {
+    let argument = if params.len() > 1 {
         params[1].clone()
     } else {
         params[0].clone()
     };
+    let key = resolve_approval_key(&pending, &argument)?;
 
     match action.as_str() {
         "approve" => {
-            if let Some(entry) = approvals.get_mut(&key) {
-                entry.status = crate::config::ApprovalStatus::Approved;
-                entry.approved_at = util::now_secs_i64();
-                crate::config::save_approvals(context, &approvals)?;
-                println!("Approved: {key}");
-            } else {
-                eprintln!("{key} is not a pending approval entry.");
-            }
+            let Some(entry) = approvals.get_mut(&key) else {
+                bail!("{key} is not a pending approval entry");
+            };
+            entry.status = crate::config::ApprovalStatus::Approved;
+            entry.approved_at = util::now_secs_i64();
+            crate::config::save_approvals(context, &approvals)?;
+            println!("Approved: {key}");
         }
         "deny" => {
-            if let Some(entry) = approvals.get_mut(&key) {
-                entry.status = crate::config::ApprovalStatus::Denied;
-                crate::config::save_approvals(context, &approvals)?;
-                println!("Denied: {key}");
-            } else {
-                eprintln!("{key} is not a pending approval entry.");
-            }
+            let Some(entry) = approvals.get_mut(&key) else {
+                bail!("{key} is not a pending approval entry");
+            };
+            entry.status = crate::config::ApprovalStatus::Denied;
+            crate::config::save_approvals(context, &approvals)?;
+            println!("Denied: {key}");
         }
         _ => bail!("unknown action {action}, use \"approve\" or \"deny\""),
     }
@@ -697,4 +715,45 @@ EXAMPLES
         util::dim("<NETC_HOME>/store/v1/packages"),
         util::dim("node_modules/<name> → store")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approval(project: bool) -> crate::config::ApprovalEntry {
+        crate::config::ApprovalEntry {
+            integrity: String::new(),
+            status: crate::config::ApprovalStatus::Pending,
+            approved_at: 0,
+            project,
+        }
+    }
+
+    #[test]
+    fn approval_arguments_resolve_list_numbers_and_keys() {
+        let path = String::from("\\\\?\\C:\\work\\app");
+        let package = String::from("core-js@3.51.0");
+        let project_entry = approval(true);
+        let package_entry = approval(false);
+        let pending = vec![(&path, &project_entry), (&package, &package_entry)];
+
+        // List numbers are 1-based, matching what `netc approve-builds` prints.
+        assert_eq!(resolve_approval_key(&pending, "1").unwrap(), path.as_str());
+        assert_eq!(
+            resolve_approval_key(&pending, "2").unwrap(),
+            package.as_str()
+        );
+
+        // A named entry still resolves, and is not mistaken for a number.
+        assert_eq!(
+            resolve_approval_key(&pending, "core-js@3.51.0").unwrap(),
+            "core-js@3.51.0"
+        );
+
+        // Numbers off either end are reported instead of being treated as keys.
+        assert!(resolve_approval_key(&pending, "3").is_err());
+        assert!(resolve_approval_key(&pending, "0").is_err());
+        assert!(resolve_approval_key(&[], "1").is_err());
+    }
 }
