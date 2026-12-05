@@ -713,6 +713,7 @@ MACHINE COMMANDS
   netc remove -g <pkg>...         remove a global tool
   netc bin                        print the directory that holds global bins
   netc store [path|list|prune|verify]
+  netc approve-builds             list and approve/deny pending lifecycle scripts
   netc doctor                     diagnose the store, links and PATH
 
 OPTIONS
@@ -736,6 +737,7 @@ EXAMPLES
   netc add cowsay
   npx cowsay \"hello\"   # or: netc exec cowsay hello
   netc add -g typescript
+  netc approve-builds approve 1
   netc doctor",
         util::bold("netc — install once, use everywhere"),
         util::dim(&format!("v{VERSION} · device-global package manager")),
