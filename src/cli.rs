@@ -405,18 +405,48 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
     }
 }
 
-/// Resolves the `approve`/`deny` argument: a number in the printed list picks that
-/// pending entry (so a project path need not be pasted), anything else is a literal key.
-fn resolve_approval_key(
-    pending: &[(&String, &crate::config::ApprovalEntry)],
-    argument: &str,
-) -> Result<String> {
+/// One listed approval entry: its key and the recorded decision.
+type ListedEntry<'a> = (&'a String, &'a crate::config::ApprovalEntry);
+
+/// The entries a decision can still change, in listing order: undecided first, then
+/// denied, so a denied build can be approved again by number. Approved entries are left
+/// out because they need no further decision.
+fn split_decisions(
+    approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
+) -> (Vec<ListedEntry<'_>>, Vec<ListedEntry<'_>>) {
+    let mut pending = Vec::new();
+    let mut denied = Vec::new();
+    for (key, entry) in approvals {
+        match entry.status {
+            crate::config::ApprovalStatus::Pending => pending.push((key, entry)),
+            crate::config::ApprovalStatus::Denied => denied.push((key, entry)),
+            crate::config::ApprovalStatus::Approved => {}
+        }
+    }
+    (pending, denied)
+}
+
+fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalEntry) {
+    if entry.project {
+        // Keyed by the project path: these are the project's own netc.json scripts,
+        // not a package tarball.
+        println!("  [{number}] {key} {}", util::dim("(project scripts)"));
+    } else if entry.integrity.is_empty() {
+        println!("  [{number}] {key}");
+    } else {
+        println!("  [{number}] {key} (integrity: {})", entry.integrity);
+    }
+}
+
+/// Resolves the `approve`/`deny` argument: a number printed by the listing picks that
+/// entry (so a key need not be pasted), anything else is a literal key.
+fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<String> {
     if let Ok(number) = argument.parse::<usize>() {
-        if let Some((key, _)) = pending.get(number.wrapping_sub(1)) {
+        if let Some((key, _)) = entries.get(number.wrapping_sub(1)) {
             return Ok(key.to_string());
         }
         bail!(
-            "there is no pending approval {number}; run `netc approve-builds` to see the \
+            "there is no approval {number} to decide; run `netc approve-builds` to see the \
              numbered list (or pass an entry key)"
         );
     }
@@ -425,27 +455,24 @@ fn resolve_approval_key(
 
 fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
     let mut approvals = crate::config::load_approvals(context);
-    let pending: Vec<(&String, &crate::config::ApprovalEntry)> = approvals
-        .iter()
-        .filter(|(_, entry)| entry.status == crate::config::ApprovalStatus::Pending)
-        .collect();
+    let (pending, denied) = split_decisions(&approvals);
+    let decidable: Vec<ListedEntry<'_>> = pending.iter().chain(denied.iter()).cloned().collect();
 
     if params.is_empty() {
-        if pending.is_empty() {
+        if decidable.is_empty() {
             println!("No pending approvals.");
             return Ok(0);
         }
-        println!("Pending approvals:");
-        for (index, (key, entry)) in pending.iter().enumerate() {
-            let number = index + 1;
-            if entry.project {
-                // Keyed by the project path: these are the project's own netc.json
-                // scripts, not a package tarball.
-                println!("  [{number}] {key} {}", util::dim("(project scripts)"));
-            } else if entry.integrity.is_empty() {
-                println!("  [{number}] {key}");
-            } else {
-                println!("  [{number}] {key} (integrity: {})", entry.integrity);
+        if !pending.is_empty() {
+            println!("Pending approvals:");
+            for (index, (key, entry)) in pending.iter().enumerate() {
+                print_decision_row(index + 1, key, entry);
+            }
+        }
+        if !denied.is_empty() {
+            println!("Denied builds (pass the number to approve again):");
+            for (index, (key, entry)) in denied.iter().enumerate() {
+                print_decision_row(pending.len() + index + 1, key, entry);
             }
         }
         return Ok(0);
@@ -457,7 +484,7 @@ fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
     } else {
         params[0].clone()
     };
-    let key = resolve_approval_key(&pending, &argument)?;
+    let key = resolve_approval_key(&decidable, &argument)?;
 
     match action.as_str() {
         "approve" => {
@@ -755,5 +782,33 @@ mod tests {
         assert!(resolve_approval_key(&pending, "3").is_err());
         assert!(resolve_approval_key(&pending, "0").is_err());
         assert!(resolve_approval_key(&[], "1").is_err());
+    }
+
+    #[test]
+    fn denied_entries_are_reachable_by_number() {
+        let mut approvals = std::collections::BTreeMap::new();
+        approvals.insert("core-js@3.51.0".to_string(), approval(false));
+        let mut denied_project = approval(true);
+        denied_project.status = crate::config::ApprovalStatus::Denied;
+        approvals.insert(String::from("\\\\?\\C:\\work\\app"), denied_project);
+        let mut already_approved = approval(false);
+        already_approved.status = crate::config::ApprovalStatus::Approved;
+        approvals.insert("left-pad@1.0.0".to_string(), already_approved);
+
+        let (pending, denied) = split_decisions(&approvals);
+        assert_eq!(pending.len(), 1);
+        assert_eq!(denied.len(), 1, "approved entries are not listed again");
+
+        // Numbers follow the listing: undecided first, then denied.
+        let decidable: Vec<ListedEntry<'_>> =
+            pending.iter().chain(denied.iter()).cloned().collect();
+        assert_eq!(
+            resolve_approval_key(&decidable, "1").unwrap(),
+            "core-js@3.51.0"
+        );
+        assert_eq!(
+            resolve_approval_key(&decidable, "2").unwrap(),
+            "\\\\?\\C:\\work\\app"
+        );
     }
 }
