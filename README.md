@@ -71,8 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds` | list package builds awaiting a decision |
-| `netc approve-builds approve <name@version>` / `deny <name@version>` | record an approval decision |
+| `netc approve-builds` | list builds awaiting a decision; `approve` / `deny <key>` records one |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -93,7 +92,7 @@ Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`,
     tmp\                        staging area for installs in progress
   bin\                          shims for `netc add -g` tools
   global.json                   globally installed tools
-  approved.json                 build approvals, keyed name@version
+  approved.json                 build approvals, keyed name@version or project path
   registry.json                 which project roots pin each name@version
   netc-home.json                store schema and device identity
 ```
@@ -176,13 +175,13 @@ scripts in that checkout's `netc.json` and nothing else.
 * The store is per machine, not per drive: a USB stick moved to a different computer
   will reuse that computer's store, and install anything missing there.
 * Every successful install records the project's resolved tree in `registry.json`, keyed
-  `name@version` with the project roots that pin it. `netc store prune` drops records
-  whose project directory is gone or whose lockfile no longer pins that version, then
-  reports the store entries and cached tarballs nothing uses. Nothing is deleted: a
-  global tool's dependencies are not listed in `global.json`, so removing entries on
-  that basis could break an installed tool. If `registry.json` is missing or was written
-  by an older version, prune reports nothing: run `netc install` in each project once,
-  then prune again.
+  `name@version` with the project roots that pin it. `netc store prune` deletes cached
+  tarballs, drops records whose project directory is gone or whose lockfile no longer
+  pins that version, and reports the store entries nothing uses. Store entries are left
+  in place: a global tool's dependencies are not listed in `global.json`, so removing one
+  on that basis could break an installed tool. If `registry.json` is missing or was
+  written by an older version, prune reports nothing: run `netc install` in each project
+  once, then prune again.
 * Two netc processes can safely install at the same time: each store entry is guarded
   by an OS file lock (`flock` on Unix, `LockFileEx` on Windows) while it is built, and
   the kernel releases that lock when the process dies. The lock files stay in `locks\`;

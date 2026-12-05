@@ -376,8 +376,8 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
             }
             println!("registry: {projects} stale project records, {entries} empty entries dropped");
             println!(
-                "{} unreferenced packages ({}); nothing was deleted, because a global tool's \
-                 dependencies are not listed in global.json",
+                "{} unreferenced packages ({}); store entries are left in place, because a \
+                 global tool's dependencies are not listed in global.json",
                 orphans.len(),
                 util::human_bytes(bytes)
             );

@@ -336,8 +336,9 @@ pub fn save_registry(context: &Context, registry: &BTreeMap<String, RegistryEntr
     Ok(())
 }
 
-/// The resolved path recorded for a project, so one reached through a junction or a
-/// relative path is not recorded twice.
+/// The resolved path of a project, so one reached through a junction or a relative path
+/// is not counted twice. Used for `registry.json` owners and for approvals of the
+/// project's own scripts.
 pub fn project_key(dir: &Path) -> String {
     dir.canonicalize()
         .unwrap_or_else(|_| dir.to_path_buf())
