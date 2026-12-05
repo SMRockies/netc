@@ -69,12 +69,14 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc which <bin>` | print where a bin resolves from |
 | `netc add -g <pkg>...` | install a tool once for the whole device |
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
-| `netc store path\|list\|prune\|verify` | inspect or clean the shared store |
+| `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
+| `netc approve-builds` | list package builds awaiting a decision |
+| `netc approve-builds approve <name@version>` / `deny <name@version>` | record an approval decision |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
-Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`, `NETC_IGNORE_SCRIPTS`,
+Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`,
 `NETC_LIBC` (`glibc` or `musl`, overrides libc detection on Linux).
 
 ## On-disk layout
@@ -91,6 +93,9 @@ Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`, `NETC_IGNOR
     tmp\                        staging area for installs in progress
   bin\                          shims for `netc add -g` tools
   global.json                   globally installed tools
+  approved.json                 build approvals, keyed name@version
+  registry.json                 which project roots pin each name@version
+  netc-home.json                store schema and device identity
 ```
 
 Project files:
@@ -105,21 +110,38 @@ node_modules\      links into the store + .bin shims
 The Rust library API mirrors the CLI: `Context::load`, `store::ensure_package`,
 `installer::{add_packages, install_project, add_global, ...}`.
 
-## Install scripts run package code
+## Lifecycle scripts run only for approved builds
 
 `preinstall`, `install` and `postinstall` are **arbitrary shell commands taken from the
 package**, executed with your user's permissions and network access — exactly like npm.
-Only install packages you trust.
+netc never runs them for a version you have not approved:
 
-To install without running any package or project script:
+* a package that ships lifecycle scripts is extracted and linked as usual, and its
+  `name@version` is filed as `pending` in `approved.json`, pinned to the tarball's
+  `integrity`;
+* `netc approve-builds` lists what is waiting;
+* once approved, the next `netc install` or `netc add` runs the scripts inside the store
+  entry and marks it `scripts_run`, so they run once per version and every project
+  shares the result;
+* `deny` keeps them off, and a re-published tarball for the same version goes back to
+  pending because its integrity changed.
+
+`--ignore-scripts` skips every lifecycle script for that run and files nothing. The
+store keeps `scripts_run` in `meta\<name>@<version>.json`, so an entry whose scripts were
+skipped is completed later instead of being downloaded again.
+
+## Approving builds
 
 ```console
-netc install --ignore-scripts
+netc approve-builds                        # list entries that are still pending
+netc approve-builds approve express@5.1.0  # mark approved
+netc approve-builds deny express@5.1.0     # mark denied
 ```
 
-`NETC_IGNORE_SCRIPTS=1` does the same for a whole session. The store records that the
-scripts were skipped, so a later install without the flag runs them then (or pass
-`--force` to rebuild the package from scratch).
+Decisions live in `approved.json` in the netc home and are per device, so a build you
+approve once is trusted by every project that installs it. A project's own scripts are
+approved by its resolved path instead, which unlocks the `preinstall` and `postinstall`
+scripts in that checkout's `netc.json` and nothing else.
 
 ## Behaviour notes
 
@@ -141,15 +163,26 @@ scripts were skipped, so a later install without the flag runs them then (or pas
   detected from the musl loader unless `NETC_LIBC` says otherwise.
 * Lifecycle scripts (`preinstall`, `install`, `postinstall`) run **once per package
   version**, inside that package's directory in the store, so a native build is shared
-  by every project like the rest of the package. They get npm's environment
-  (`npm_lifecycle_event`, `npm_package_name`, `npm_package_version`, `INIT_CWD`) and a
-  `PATH` that starts with the package's `node_modules/.bin`. Pass `--ignore-scripts`
-  (or set `NETC_IGNORE_SCRIPTS`) to skip them: the store records that the scripts have
-  not run, so a later install without the flag runs them then.
-* `netc install` also runs the project's own `preinstall` and `postinstall` scripts from
-  `netc.json`; `netc add` runs `postinstall` after linking.
+  by every project like the rest of the package — but only after that version is
+  approved (see "Lifecycle scripts run only for approved builds"). They get npm's
+  environment (`npm_lifecycle_event`, `npm_package_name`, `npm_package_version`,
+  `INIT_CWD`) and a `PATH` that starts with the package's `node_modules/.bin`.
+* The project's own `preinstall` and `postinstall` scripts in `netc.json` are gated the
+  same way, but keyed by the project path: they run once that checkout is approved, and
+  appear in `netc approve-builds` on the first install. Two clones that declare the same
+  `name` and `version` approve separately, so approving one never unlocks the other.
+  `--ignore-scripts` skips them, and `netc run <script>` runs any script on request
+  without an approval.
 * The store is per machine, not per drive: a USB stick moved to a different computer
   will reuse that computer's store, and install anything missing there.
+* Every successful install records the project's resolved tree in `registry.json`, keyed
+  `name@version` with the project roots that pin it. `netc store prune` drops records
+  whose project directory is gone or whose lockfile no longer pins that version, then
+  reports the store entries and cached tarballs nothing uses. Nothing is deleted: a
+  global tool's dependencies are not listed in `global.json`, so removing entries on
+  that basis could break an installed tool. If `registry.json` is missing or was written
+  by an older version, prune reports nothing: run `netc install` in each project once,
+  then prune again.
 * Two netc processes can safely install at the same time: each store entry is guarded
   by an OS file lock (`flock` on Unix, `LockFileEx` on Windows) while it is built, and
   the kernel releases that lock when the process dies. The lock files stay in `locks\`;

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Result};
 
-use crate::config::{Context, STORE_VERSION};
+use crate::config::{self, Context, STORE_VERSION};
 use crate::link::{self, LinkMode};
 use crate::manifest::{self, GlobalTool, Importer, LockPackage, Lockfile, Manifest, ProjectState};
 use crate::registry;
@@ -212,20 +212,12 @@ pub fn add_packages(
             mode,
             bins,
         });
-
-        // Record this installation in the project registry
-        let deps: BTreeMap<String, String> = installed.meta.dependencies.clone();
-        if let Err(e) = crate::config::record_installation(context, &installed, &deps) {
-            eprintln!(
-                "{}: warning: failed to record installation: {e}",
-                util::yellow("netc:")
-            );
-        }
     }
 
     project.save(dir)?;
-    write_lock(context, dir, &project, &state)?;
+    let lockfile = write_lock(context, dir, &project, &state)?;
     manifest::save_state(dir, &state)?;
+    record_project(context, dir, &lockfile);
     run_project_event(context, dir, &project, "postinstall")?;
     Ok(added)
 }
@@ -305,26 +297,62 @@ pub fn install_project(context: &Context, dir: &Path, copy: bool) -> Result<Vec<
         }
     }
 
-    write_lock(context, dir, &project, &state)?;
+    let lockfile = write_lock(context, dir, &project, &state)?;
     manifest::save_state(dir, &state)?;
+    record_project(context, dir, &lockfile);
     run_project_event(context, dir, &project, "postinstall")?;
     Ok(roots)
 }
 
-/// Runs a project-level lifecycle event (`preinstall`/`postinstall`) from netc.json.
+/// Runs a project-level lifecycle event (`preinstall`/`postinstall`) from netc.json. The
+/// project's own scripts are gated like a package's, but keyed by the project path: they
+/// run only once this checkout is approved, and are filed as pending the first time they
+/// are skipped.
 fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &str) -> Result<()> {
     if context.ignore_scripts {
         return Ok(());
     }
+    let has_event = project
+        .scripts
+        .get(event)
+        .map(|script| !script.trim().is_empty())
+        .unwrap_or(false);
+    if !has_event {
+        return Ok(());
+    }
+    if !config::project_scripts_approved(context, dir) {
+        let _ = config::record_pending_project(context, dir);
+        return Ok(());
+    }
+    let name = if project.name.is_empty() {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("netc-project")
+            .to_string()
+    } else {
+        project.name.clone()
+    };
     scripts::run_project_scripts(
         dir,
-        &project.name,
+        &name,
         &project.version,
         &project.scripts,
         event,
         std::slice::from_ref(&context.bin_dir),
     )?;
     Ok(())
+}
+
+/// Records the project's resolved tree in the device registry, so `netc store prune` can
+/// tell which store entries a live project still needs. A failure is a warning: the
+/// install itself already succeeded.
+fn record_project(context: &Context, dir: &Path, lock: &Lockfile) {
+    if let Err(error) = config::record_installation(context, dir, lock) {
+        eprintln!(
+            "{}: warning: failed to record installation: {error}",
+            util::yellow("netc:")
+        );
+    }
 }
 
 /// Records the exact resolved tree in `netc.lock.json`.

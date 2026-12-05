@@ -1,14 +1,18 @@
 //! Lifecycle scripts.
 //!
 //! Packages that ship native code expect `preinstall`, `install` and `postinstall` to
-//! run. netc runs them **once per package version**, inside the package's directory in
-//! the shared store, so a compiled result is shared by every project like the rest of
-//! the store. The child process gets npm's environment (`npm_lifecycle_event`,
+//! run. netc runs them only for a `name@version` that `approved.json` approves (see
+//! `config::scripts_approved`); an unapproved package is extracted and linked without
+//! running any of its code, and a `pending` entry is filed for `netc approve-builds`.
+//!
+//! The events run **once per package version**, inside the package's directory in the
+//! shared store, so a compiled result is shared by every project like the rest of the
+//! store. The child process gets npm's environment (`npm_lifecycle_event`,
 //! `npm_package_name`/`_version`, `INIT_CWD`) and a `PATH` that starts with the
 //! package's `node_modules/.bin`, which is where its dependencies' bins are linked.
 //!
-//! `--ignore-scripts` (or `NETC_IGNORE_SCRIPTS`) skips the scripts; the store records
-//! that they have not run, so a later install without the flag still runs them.
+//! The store records whether the scripts ran (`scripts_run` in the entry metadata), so
+//! an entry whose scripts were skipped is completed later instead of downloaded again.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

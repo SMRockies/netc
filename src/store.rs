@@ -13,7 +13,7 @@
 //! *inside the store*, so Node's normal resolution walks from the package into the
 //! shared dependency copies — no duplication for new projects, ever.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -52,8 +52,9 @@ pub struct PackageMeta {
     /// The install-time scripts from the package's own package.json.
     #[serde(default)]
     pub scripts: BTreeMap<String, String>,
-    /// Whether those scripts have run. False when the store entry was created with
-    /// `--ignore-scripts`, in which case a later install without the flag runs them.
+    /// Whether those scripts have run. False when the entry was built without an
+    /// approval (or with `--ignore-scripts`); a later install runs them once the
+    /// version is approved.
     #[serde(default)]
     pub scripts_run: bool,
     /// Peer versions linked into this entry. `None` means the entry predates peer
@@ -184,8 +185,18 @@ pub fn ensure_package(
             if meta.scripts_run || context.ignore_scripts {
                 return Ok(reused(context, name, version, dir, meta));
             }
-            // The entry is complete but its scripts were skipped earlier. Running them
-            // writes to the store, so take this entry's lock and re-check under it.
+            // The entry is complete but its lifecycle scripts have not run. They only
+            // run once this exact version is approved, and running them writes to the
+            // store, so take the entry's lock and re-check under it.
+            if !crate::config::scripts_approved(context, name, version, meta.integrity.as_deref()) {
+                let _ = crate::config::record_pending_approval(
+                    context,
+                    name,
+                    version,
+                    meta.integrity.as_deref(),
+                );
+                return Ok(reused(context, name, version, dir, meta));
+            }
             let lock = lock::FileLock::acquire(&entry_lock(context, name, version), &key)?;
             if let Some(entry) = finish_entry(context, name, version, &dir, &lock)? {
                 return Ok(entry);
@@ -370,7 +381,14 @@ fn install_package(
     // of the shared store entry.
     let package_scripts = scripts::package_scripts(&staging)?;
     let has_scripts = !scripts::install_events(&package_scripts).is_empty();
-    if has_scripts && !context.ignore_scripts {
+    let integrity = manifest
+        .dist
+        .as_ref()
+        .and_then(|dist| dist.integrity.clone());
+    let scripts_allowed = has_scripts
+        && !context.ignore_scripts
+        && crate::config::scripts_approved(context, name, version, integrity.as_deref());
+    if scripts_allowed {
         scripts::run_install_scripts(
             &staging,
             name,
@@ -378,8 +396,18 @@ fn install_package(
             &package_scripts,
             std::slice::from_ref(&context.bin_dir),
         )?;
+    } else if has_scripts && !context.ignore_scripts {
+        // This package wants to run code on install. File it for `netc approve-builds`
+        // and keep the store entry script-free until a decision is recorded.
+        let _ =
+            crate::config::record_pending_approval(context, name, version, integrity.as_deref());
     }
 
+    // A fresh store has no `packages/<name>` directory yet, and `fs::rename` needs the
+    // destination's parent to exist.
+    if let Some(parent) = dir.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
     util::remove_path(&dir)?;
     fs::rename(&staging, &dir).with_context(|| {
         format!(
@@ -398,10 +426,7 @@ fn install_package(
     let meta = PackageMeta {
         name: name.to_string(),
         version: version.to_string(),
-        integrity: manifest
-            .dist
-            .as_ref()
-            .and_then(|dist| dist.integrity.clone()),
+        integrity: integrity.clone(),
         resolved: manifest.dist.as_ref().and_then(|dist| dist.tarball.clone()),
         dependencies: resolved_dependencies,
         bin: registry::normalize_bin(name, &manifest.bin),
@@ -410,7 +435,7 @@ fn install_package(
             .as_ref()
             .and_then(|license| license.as_str().map(|value| value.to_string())),
         scripts: package_scripts,
-        scripts_run: !has_scripts || !context.ignore_scripts,
+        scripts_run: !has_scripts || scripts_allowed,
         peers: Some(installed_peers),
         installed_at: util::now_secs_string(),
     };
@@ -775,6 +800,51 @@ pub fn remove_all_versions(context: &Context, name: &str) -> Result<Vec<String>>
 }
 
 /// Frees tarballs that are no longer needed; returns (files, bytes).
+/// Expands roots to everything they depend on inside the store, so a global tool's
+/// dependencies count as used even though `global.json` records only the tool itself.
+pub fn with_dependencies(context: &Context, roots: &BTreeSet<String>) -> Result<BTreeSet<String>> {
+    let mut seen = BTreeSet::new();
+    let mut queue: Vec<String> = roots.iter().cloned().collect();
+    while let Some(key) = queue.pop() {
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        let Some((name, version)) = key.rsplit_once('@') else {
+            continue;
+        };
+        let Some(meta) = read_meta(context, name, version)? else {
+            continue;
+        };
+        for (dependency, dependency_version) in &meta.dependencies {
+            queue.push(format!("{dependency}@{dependency_version}"));
+        }
+        for (peer, peer_version) in meta.peers.iter().flatten() {
+            queue.push(format!("{peer}@{peer_version}"));
+        }
+    }
+    Ok(seen)
+}
+
+/// Store entries that nothing references. `netc store prune` reports these and never
+/// deletes them: `global.json` lists only tool roots, so a wrong answer would leave an
+/// installed tool without its dependencies.
+pub fn unreferenced(
+    context: &Context,
+    referenced: &BTreeSet<String>,
+) -> Result<(Vec<(String, String)>, u64)> {
+    let mut found = Vec::new();
+    let mut bytes = 0u64;
+    for meta in list_installed(context)? {
+        let key = format!("{}@{}", meta.name, meta.version);
+        if referenced.contains(&key) {
+            continue;
+        }
+        bytes += util::dir_size(&package_dir(context, &meta.name, &meta.version));
+        found.push((meta.name, meta.version));
+    }
+    Ok((found, bytes))
+}
+
 pub fn prune_cache(context: &Context) -> Result<(usize, u64)> {
     let mut files = 0usize;
     let mut bytes = 0u64;

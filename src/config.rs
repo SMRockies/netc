@@ -2,14 +2,13 @@
 
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
-use crate::manifest::MANIFEST_FILE;
-use crate::store::InstalledPackage;
+use crate::manifest::{Lockfile, MANIFEST_FILE};
 use crate::util;
 
 pub const STORE_VERSION: &str = "v1";
@@ -56,7 +55,8 @@ pub struct Context {
     pub registry: String,
     pub offline: bool,
     pub force: bool,
-    /// Skip `preinstall`/`install`/`postinstall` scripts (`--ignore-scripts`).
+    /// Force-skip every lifecycle script (`--ignore-scripts`). Off by default: package
+    /// scripts run only for a `name@version` that `approved.json` approves.
     pub ignore_scripts: bool,
     pub stats: Stats,
 }
@@ -85,7 +85,7 @@ impl Context {
                 .filter(|value| !value.trim().is_empty())
                 .unwrap_or_else(|| "https://registry.npmjs.org".to_string()),
             offline: offline || std::env::var_os("NETC_OFFLINE").is_some(),
-            ignore_scripts: true,
+            ignore_scripts: false,
             force,
             stats: Stats::default(),
             store_root,
@@ -215,20 +215,117 @@ pub fn save_approvals(
     Ok(())
 }
 
+/// The key approvals and registry entries are filed under.
+pub fn approval_key(name: &str, version: &str) -> String {
+    format!("{name}@{version}")
+}
+
+/// Whether this package version may run its lifecycle scripts. The approval is pinned to
+/// the tarball's integrity, so re-publishing the same version loses it.
+pub fn scripts_approved(
+    context: &Context,
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+) -> bool {
+    let approvals = load_approvals(context);
+    let Some(entry) = approvals.get(&approval_key(name, version)) else {
+        return false;
+    };
+    if entry.status != ApprovalStatus::Approved {
+        return false;
+    }
+    match integrity {
+        Some(actual) if !entry.integrity.is_empty() => actual == entry.integrity,
+        _ => true,
+    }
+}
+
+/// Files a `Pending` entry for a package whose scripts were skipped, so
+/// `netc approve-builds` can list it. An existing decision is kept for the same
+/// tarball; a different integrity puts the entry back to pending.
+pub fn record_pending_approval(
+    context: &Context,
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+) -> Result<()> {
+    let mut approvals = load_approvals(context);
+    let key = approval_key(name, version);
+    match approvals.get_mut(&key) {
+        Some(entry) => match integrity {
+            // A different tarball for the same version: the earlier decision was about
+            // other code, so it no longer applies.
+            Some(value) if !entry.integrity.is_empty() && entry.integrity != value => {
+                entry.integrity = value.to_string();
+                entry.status = ApprovalStatus::Pending;
+                entry.approved_at = 0;
+            }
+            Some(value) => entry.integrity = value.to_string(),
+            None => {}
+        },
+        None => {
+            approvals.insert(
+                key,
+                ApprovalEntry {
+                    integrity: integrity.unwrap_or_default().to_string(),
+                    status: ApprovalStatus::Pending,
+                    approved_at: 0,
+                    project: false,
+                },
+            );
+        }
+    }
+    save_approvals(context, &approvals)
+}
+
+/// Whether a project may run the `preinstall`/`postinstall` scripts from its own
+/// `netc.json`. Keyed by the resolved project path rather than `name@version`: two
+/// checkouts that both declare `0.0.0` hold different code, so approving one must not
+/// unlock the other.
+pub fn project_scripts_approved(context: &Context, project_root: &Path) -> bool {
+    load_approvals(context)
+        .get(&project_key(project_root))
+        .map(|entry| entry.status == ApprovalStatus::Approved)
+        .unwrap_or(false)
+}
+
+/// Files a `Pending` entry for a project whose own scripts were skipped, so
+/// `netc approve-builds` can list its path. A decision already recorded for the path
+/// stands.
+pub fn record_pending_project(context: &Context, project_root: &Path) -> Result<()> {
+    let key = project_key(project_root);
+    let mut approvals = load_approvals(context);
+    if approvals.contains_key(&key) {
+        return Ok(());
+    }
+    approvals.insert(
+        key,
+        ApprovalEntry {
+            integrity: String::new(),
+            status: ApprovalStatus::Pending,
+            approved_at: 0,
+            project: true,
+        },
+    );
+    save_approvals(context, &approvals)
+}
+
 /// Path to the per-device project registry file.
 fn registry_path(context: &Context) -> PathBuf {
     context.home.join("registry.json")
 }
 
-/// Load the project registry from disk.
-pub fn load_registry(context: &Context) -> Result<BTreeMap<String, RegistryEntry>> {
+/// Load the project registry from disk. A file written by an older netc has a different
+/// shape and is treated as empty: the next install rebuilds it.
+pub fn load_registry(context: &Context) -> BTreeMap<String, RegistryEntry> {
     if let Ok(data) = std::fs::read_to_string(&registry_path(context)) {
         match serde_json::from_str::<BTreeMap<String, RegistryEntry>>(&data) {
-            Ok(map) => Ok(map),
-            Err(_) => Ok(BTreeMap::new()),
+            Ok(map) => map,
+            Err(_) => BTreeMap::new(),
         }
     } else {
-        Ok(BTreeMap::new())
+        BTreeMap::new()
     }
 }
 
@@ -239,62 +336,425 @@ pub fn save_registry(context: &Context, registry: &BTreeMap<String, RegistryEntr
     Ok(())
 }
 
-/// Record a newly installed project in the registry.
-pub fn record_installation(
-    context: &Context,
-    installed: &InstalledPackage,
-    dependencies: &BTreeMap<String, String>,
-) -> Result<()> {
-    let mut registry = load_registry(context)?;
-
-    // Use the resolved package directory as the project root
-    let project_root = installed.dir.clone().to_string_lossy().to_string();
-    let name_version = format!("{}/{}", installed.name, installed.version);
-
-    // Canonicalize the path (resolve symlinks, make absolute)
-    let project_root = if std::path::Path::new(&project_root).is_absolute() {
-        project_root.to_string()
-    } else {
-        let resolved = context.store_root.join(project_root);
-        resolved.canonicalize()?.to_string_lossy().to_string()
-    };
-
-    let entry = RegistryEntry {
-        project_root,
-        name_version: name_version.clone(),
-        dependencies: dependencies.clone(),
-        added_at: util::now_secs_i64(),
-    };
-
-    // If a previous entry exists for this name@version, replace it
-    registry.insert(name_version, entry);
-
-    save_registry(context, &registry)?;
-    Ok(())
+/// The resolved path recorded for a project, so one reached through a junction or a
+/// relative path is not recorded twice.
+pub fn project_key(dir: &Path) -> String {
+    dir.canonicalize()
+        .unwrap_or_else(|_| dir.to_path_buf())
+        .to_string_lossy()
+        .to_string()
 }
 
-/// An entry in the per-device project registry.
+/// Records every version the project pins, keyed `name@version`, with this project as an
+/// owner. `netc store prune` uses the owners to tell which store entries are still
+/// needed. Versions the project no longer pins lose this project from their entry.
+pub fn record_installation(context: &Context, project_root: &Path, lock: &Lockfile) -> Result<()> {
+    let mut registry = load_registry(context);
+    let root = project_key(project_root);
+    let now = util::now_secs_i64();
+    let pinned: BTreeMap<String, String> = lock
+        .packages
+        .values()
+        .map(|package| (package.name.clone(), package.version.clone()))
+        .collect();
+
+    for key in lock.packages.keys() {
+        registry
+            .entry(key.clone())
+            .or_insert_with(|| RegistryEntry {
+                name_version: key.clone(),
+                projects: BTreeMap::new(),
+            })
+            .projects
+            .insert(
+                root.clone(),
+                RegistryProject {
+                    added_at: now,
+                    dependencies: pinned.clone(),
+                },
+            );
+    }
+
+    for (key, entry) in registry.iter_mut() {
+        if !lock.packages.contains_key(key) {
+            entry.projects.remove(&root);
+        }
+    }
+    registry.retain(|_, entry| !entry.projects.is_empty());
+
+    save_registry(context, &registry)
+}
+
+/// Whether `registry.json` exists and parses. A file left by an older netc has a
+/// different shape; treating it as empty would let the first `netc store prune` delete
+/// every installed package, so callers check this before removing anything.
+pub fn registry_is_readable(context: &Context) -> bool {
+    let Ok(data) = std::fs::read_to_string(&registry_path(context)) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+        return false;
+    };
+    // Entries written by an older netc are keyed `name/version` and carry no `projects`
+    // map, so a file whose entries lack one cannot describe the store.
+    match value.as_object() {
+        Some(entries) => entries
+            .values()
+            .all(|entry| entry.get("projects").is_some()),
+        None => false,
+    }
+}
+
+/// Drops registry records whose project directory is gone, or whose project no longer
+/// pins that version, and returns the keys a live project still references.
+pub fn prune_registry(context: &Context) -> Result<(usize, usize, BTreeSet<String>)> {
+    if !registry_is_readable(context) {
+        // Nothing trustworthy to reconcile against. Leave the file for an install to
+        // rebuild instead of reconciling the store against an empty registry.
+        return Ok((0, 0, BTreeSet::new()));
+    }
+    let registry = load_registry(context);
+    let mut kept: BTreeMap<String, RegistryEntry> = BTreeMap::new();
+    let mut live: BTreeSet<String> = BTreeSet::new();
+    let mut dropped_projects = 0usize;
+    let mut dropped_entries = 0usize;
+
+    for (key, mut entry) in registry {
+        let before = entry.projects.len();
+        entry.projects.retain(|root, project| {
+            let path = Path::new(root);
+            if !path.is_dir() {
+                return false;
+            }
+            match crate::manifest::load_lock(path) {
+                Ok(Some(lock)) => lock.packages.contains_key(&key),
+                _ => project.pins(&key),
+            }
+        });
+        dropped_projects += before - entry.projects.len();
+        if entry.projects.is_empty() {
+            dropped_entries += 1;
+            continue;
+        }
+        live.insert(key.clone());
+        kept.insert(key, entry);
+    }
+
+    save_registry(context, &kept)?;
+    Ok((dropped_projects, dropped_entries, live))
+}
+
+/// One installed version in the per-device registry.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegistryEntry {
-    /// The project root path (resolved absolute path as string).
-    pub project_root: String,
-    /// The package name@version that was installed.
+    /// `name@version`, the same key `approved.json` uses.
     pub name_version: String,
-    /// List of dependency name@version that this project depends on.
-    pub dependencies: BTreeMap<String, String>,
-    /// When the project was added (epoch seconds).
-    pub added_at: i64,
+    /// Project root (resolved absolute path) → what that project pins.
+    #[serde(default)]
+    pub projects: BTreeMap<String, RegistryProject>,
 }
 
-/// An approval entry for a package name@version.
+/// What one project pins.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegistryProject {
+    /// When the project last recorded this version (epoch seconds).
+    pub added_at: i64,
+    /// The project's resolved tree at that time, `name` → `version`.
+    #[serde(default)]
+    pub dependencies: BTreeMap<String, String>,
+}
+
+impl RegistryProject {
+    /// Whether the tree this project recorded still pins `name@version`.
+    fn pins(&self, key: &str) -> bool {
+        self.dependencies
+            .iter()
+            .any(|(name, version)| approval_key(name, version) == key)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::LockPackage;
+
+    fn test_context(tag: &str) -> Context {
+        let home = std::env::temp_dir().join(format!("netc-config-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        Context::load(Some(home), None, true, false).unwrap()
+    }
+
+    fn project(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("netc-project-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn lockfile(packages: &[(&str, &str)]) -> Lockfile {
+        let mut map = BTreeMap::new();
+        for (name, version) in packages {
+            map.insert(
+                approval_key(name, version),
+                LockPackage {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    integrity: None,
+                    resolved: None,
+                    bin: BTreeMap::new(),
+                    dependencies: BTreeMap::new(),
+                },
+            );
+        }
+        Lockfile {
+            lockfile_version: 1,
+            store_version: STORE_VERSION.to_string(),
+            importers: BTreeMap::new(),
+            packages: map,
+        }
+    }
+
+    fn decide(context: &Context, key: &str, status: ApprovalStatus) {
+        let mut approvals = load_approvals(context);
+        approvals.get_mut(key).unwrap().status = status;
+        save_approvals(context, &approvals).unwrap();
+    }
+
+    #[test]
+    fn approvals_are_pending_until_approved_and_pinned_to_integrity() {
+        let context = test_context("approval");
+        assert!(!scripts_approved(
+            &context,
+            "left-pad",
+            "1.0.0",
+            Some("sha512-a")
+        ));
+
+        record_pending_approval(&context, "left-pad", "1.0.0", Some("sha512-a")).unwrap();
+        let entry = load_approvals(&context).remove("left-pad@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Pending);
+        assert_eq!(entry.integrity, "sha512-a");
+        assert!(!scripts_approved(
+            &context,
+            "left-pad",
+            "1.0.0",
+            Some("sha512-a")
+        ));
+
+        decide(&context, "left-pad@1.0.0", ApprovalStatus::Approved);
+        assert!(scripts_approved(
+            &context,
+            "left-pad",
+            "1.0.0",
+            Some("sha512-a")
+        ));
+        // A different tarball for the same version is not covered by the approval.
+        assert!(!scripts_approved(
+            &context,
+            "left-pad",
+            "1.0.0",
+            Some("sha512-b")
+        ));
+        // Neither is another version.
+        assert!(!scripts_approved(
+            &context,
+            "left-pad",
+            "1.0.1",
+            Some("sha512-a")
+        ));
+
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+
+    #[test]
+    fn a_denied_build_stays_off_and_keeps_its_decision() {
+        let context = test_context("denied");
+        record_pending_approval(&context, "sharp", "0.33.0", Some("sha512-a")).unwrap();
+        decide(&context, "sharp@0.33.0", ApprovalStatus::Denied);
+        assert!(!scripts_approved(
+            &context,
+            "sharp",
+            "0.33.0",
+            Some("sha512-a")
+        ));
+
+        record_pending_approval(&context, "sharp", "0.33.0", Some("sha512-a")).unwrap();
+        assert_eq!(
+            load_approvals(&context).get("sharp@0.33.0").unwrap().status,
+            ApprovalStatus::Denied
+        );
+
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+
+    #[test]
+    fn a_re_published_tarball_goes_back_to_pending() {
+        let context = test_context("republish");
+        record_pending_approval(&context, "pkg", "1.0.0", Some("sha512-a")).unwrap();
+        decide(&context, "pkg@1.0.0", ApprovalStatus::Approved);
+        assert!(scripts_approved(&context, "pkg", "1.0.0", Some("sha512-a")));
+
+        record_pending_approval(&context, "pkg", "1.0.0", Some("sha512-b")).unwrap();
+        let entry = load_approvals(&context).remove("pkg@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Pending);
+        assert_eq!(entry.integrity, "sha512-b");
+        assert!(!scripts_approved(
+            &context,
+            "pkg",
+            "1.0.0",
+            Some("sha512-a")
+        ));
+        assert!(!scripts_approved(
+            &context,
+            "pkg",
+            "1.0.0",
+            Some("sha512-b")
+        ));
+
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+
+    #[test]
+    fn registry_is_keyed_by_name_at_version_with_the_project_root() {
+        let context = test_context("registry");
+        let first = project("first");
+        let second = project("second");
+
+        record_installation(&context, &first, &lockfile(&[("express", "5.1.0")])).unwrap();
+        let registry = load_registry(&context);
+        let entry = registry.get("express@5.1.0").unwrap();
+        assert_eq!(entry.name_version, "express@5.1.0");
+        assert!(entry.projects.contains_key(&project_key(&first)));
+
+        record_installation(&context, &second, &lockfile(&[("express", "5.1.0")])).unwrap();
+        assert_eq!(
+            load_registry(&context)
+                .get("express@5.1.0")
+                .unwrap()
+                .projects
+                .len(),
+            2
+        );
+
+        // Dropping the dependency removes only this project from the entry.
+        record_installation(&context, &second, &lockfile(&[])).unwrap();
+        let registry = load_registry(&context);
+        let entry = registry.get("express@5.1.0").unwrap();
+        assert_eq!(entry.projects.len(), 1);
+        assert!(entry.projects.contains_key(&project_key(&first)));
+
+        let _ = std::fs::remove_dir_all(&context.home);
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+    }
+
+    #[test]
+    fn project_scripts_gate_per_project_path_so_clones_are_independent() {
+        let context = test_context("project-paths");
+        // Two checkouts whose netc.json declares the same name and version, as two
+        // clones of one repo would.
+        let first = project("clone-a");
+        let second = project("clone-b");
+        assert_ne!(project_key(&first), project_key(&second));
+
+        assert!(!project_scripts_approved(&context, &first));
+        assert!(!project_scripts_approved(&context, &second));
+
+        record_pending_project(&context, &first).unwrap();
+        record_pending_project(&context, &second).unwrap();
+        assert_eq!(load_approvals(&context).len(), 2);
+        assert!(!project_scripts_approved(&context, &first));
+        // Flagged so `netc approve-builds` can say what the entry covers.
+        assert!(load_approvals(&context)[&project_key(&first)].project);
+
+        // A package approval is never flagged as a project entry.
+        record_pending_approval(&context, "left-pad", "1.0.0", Some("sha512-a")).unwrap();
+        assert!(!load_approvals(&context)["left-pad@1.0.0"].project);
+
+        // Approving the first checkout leaves the second locked.
+        decide(&context, &project_key(&first), ApprovalStatus::Approved);
+        assert!(project_scripts_approved(&context, &first));
+        assert!(!project_scripts_approved(&context, &second));
+
+        // A later skip re-files the pending entry without clearing the approval.
+        record_pending_project(&context, &first).unwrap();
+        assert!(project_scripts_approved(&context, &first));
+        assert!(!project_scripts_approved(&context, &second));
+
+        decide(&context, &project_key(&second), ApprovalStatus::Approved);
+        assert!(project_scripts_approved(&context, &second));
+
+        let _ = std::fs::remove_dir_all(&first);
+        let _ = std::fs::remove_dir_all(&second);
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+
+    #[test]
+    fn prune_ignores_a_registry_from_an_older_version() {
+        let context = test_context("stale-registry");
+        let stale = r#"{"left-pad/1.0.0":{"project_root":"C:\\gone","name_version":"left-pad/1.0.0","dependencies":{},"added_at":1}}"#;
+        std::fs::write(context.home.join("registry.json"), stale).unwrap();
+
+        assert!(!registry_is_readable(&context));
+        let (projects, entries, referenced) = prune_registry(&context).unwrap();
+        assert_eq!((projects, entries), (0, 0));
+        assert!(referenced.is_empty());
+        // The file is left alone, so prune removes nothing on the strength of it.
+        assert!(std::fs::read_to_string(context.home.join("registry.json"))
+            .unwrap()
+            .contains("left-pad/1.0.0"));
+
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+
+    #[test]
+    fn prune_drops_records_whose_project_is_gone() {
+        let context = test_context("prune");
+        let live = project("live");
+        let gone = project("gone");
+        record_installation(&context, &live, &lockfile(&[("left-pad", "1.0.0")])).unwrap();
+        record_installation(&context, &gone, &lockfile(&[("left-pad", "1.0.0")])).unwrap();
+
+        let (dropped, _, referenced) = prune_registry(&context).unwrap();
+        assert_eq!(dropped, 0);
+        assert!(referenced.contains("left-pad@1.0.0"));
+
+        std::fs::remove_dir_all(&gone).unwrap();
+        let (dropped, _, referenced) = prune_registry(&context).unwrap();
+        assert_eq!(dropped, 1);
+        assert_eq!(
+            load_registry(&context)
+                .get("left-pad@1.0.0")
+                .unwrap()
+                .projects
+                .len(),
+            1
+        );
+        assert!(referenced.contains("left-pad@1.0.0"));
+
+        std::fs::remove_dir_all(&live).unwrap();
+        let (_, entries, referenced) = prune_registry(&context).unwrap();
+        assert_eq!(entries, 1);
+        assert!(referenced.is_empty());
+        assert!(load_registry(&context).is_empty());
+
+        let _ = std::fs::remove_dir_all(&context.home);
+    }
+}
+
+/// An approval entry: a package `name@version`, or a project path covering the
+/// project's own `netc.json` scripts.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApprovalEntry {
-    /// The package integrity hash (from the tarball).
+    /// The package integrity hash (from the tarball); empty for project entries.
     pub integrity: String,
     /// Current status: pending, approved, or denied.
     pub status: ApprovalStatus,
     /// When it was approved (epoch seconds), or 0 if pending.
     pub approved_at: i64,
+    /// True when this entry covers a project's own lifecycle scripts, keyed by path.
+    #[serde(default)]
+    pub project: bool,
 }
 
 /// Package approval status.

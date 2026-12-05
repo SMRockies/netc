@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{anyhow, bail, Context as _, Result};
 
-use crate::config::Context;
+use crate::config::{self, Context};
 use crate::installer;
 use crate::link;
 use crate::manifest;
@@ -345,6 +345,42 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
                 "removed {files} cached tarballs ({})",
                 util::human_bytes(bytes)
             );
+
+            let trusted = config::registry_is_readable(context);
+            let (projects, entries, referenced) = config::prune_registry(context)?;
+            let global = manifest::load_global(context)?;
+            let mut roots = referenced;
+            roots.extend(
+                global
+                    .tools
+                    .iter()
+                    .map(|(name, tool)| format!("{name}@{}", tool.version)),
+            );
+            let (orphans, bytes) = if trusted {
+                // `global.json` records only tool roots, so expand them through the store
+                // before calling anything unreferenced.
+                let in_use = store::with_dependencies(context, &roots)?;
+                store::unreferenced(context, &in_use)?
+            } else {
+                println!(
+                    "{}",
+                    util::yellow(
+                        "registry.json is missing or unreadable: run `netc install` in each \
+                         project, then prune again — unreferenced entries cannot be reported"
+                    )
+                );
+                (Vec::new(), 0)
+            };
+            for (name, version) in &orphans {
+                println!("{} {name}@{version} (unreferenced)", util::yellow("?"));
+            }
+            println!("registry: {projects} stale project records, {entries} empty entries dropped");
+            println!(
+                "{} unreferenced packages ({}); nothing was deleted, because a global tool's \
+                 dependencies are not listed in global.json",
+                orphans.len(),
+                util::human_bytes(bytes)
+            );
             Ok(0)
         }
         "verify" => {
@@ -378,12 +414,20 @@ fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
 
     if params.is_empty() {
         if pending.is_empty() {
-            println!("No pending package approvals.");
+            println!("No pending approvals.");
             return Ok(0);
         }
-        println!("Pending package approvals:");
+        println!("Pending approvals:");
         for (key, entry) in &pending {
-            println!("  {} (integrity: {})", key, entry.integrity);
+            if entry.project {
+                // Keyed by the project path: these are the project's own netc.json
+                // scripts, not a package tarball.
+                println!("  {key} {}", util::dim("(project scripts)"));
+            } else if entry.integrity.is_empty() {
+                println!("  {key}");
+            } else {
+                println!("  {} (integrity: {})", key, entry.integrity);
+            }
         }
         return Ok(0);
     }
