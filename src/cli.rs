@@ -646,7 +646,7 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
 
     let action = params[0].to_lowercase();
     if action == "forget" {
-        return forget_approvals(context, flags, &approvals, &entries, params);
+        return forget_approvals(context, flags.stale, &approvals, &entries, params.get(1));
     }
     let argument = if params.len() > 1 {
         params[1].clone()
@@ -738,15 +738,15 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
 /// its scripts stay skipped until someone approves them.
 fn forget_approvals(
     context: &Context,
-    flags: &Flags,
+    stale: bool,
     approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
     entries: &[ListedEntry<'_>],
-    params: &[String],
+    argument: Option<&String>,
 ) -> Result<u8> {
-    let keys = if flags.stale {
+    let keys = if stale {
         stale_approvals(context, approvals)?
     } else {
-        let Some(argument) = params.get(1) else {
+        let Some(argument) = argument else {
             bail!(
                 "usage: netc approve-builds forget <number|key|path>, or `forget --stale` to \
                  drop every entry nothing refers to"
@@ -765,11 +765,11 @@ fn forget_approvals(
 
     let mut forgotten: Vec<String> = Vec::new();
     crate::config::update_approvals(context, |approvals| {
-        forgotten.extend(
-            keys.iter()
-                .filter(|key| approvals.remove(*key).is_some())
-                .cloned(),
-        );
+        forgotten = keys
+            .iter()
+            .filter(|key| approvals.remove(*key).is_some())
+            .cloned()
+            .collect();
         Ok(!forgotten.is_empty())
     })?;
     for key in &forgotten {
