@@ -159,7 +159,9 @@ an entry: from the extracted store copy for a package, and from the project's ow
 is what would run — the listing's integrity only proves which tarball was trusted. The
 header repeats what the decision is pinned to (the tarball's integrity, or the scripts'
 fingerprint for a project entry, or `none recorded` when an approval was not pinned to any
-bytes), so the detail view carries both halves of the decision.
+bytes), so the detail view carries both halves of the decision. `show` takes a list number,
+an entry key, or a project path: the path is canonicalised before lookup, so a hand-typed
+`C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval

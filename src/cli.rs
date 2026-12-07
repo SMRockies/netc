@@ -528,6 +528,26 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
     Ok(argument.to_string())
 }
 
+/// The entry a `show` argument names. A number or a key resolves like any other decision; a
+/// hand-typed project path is canonicalised first, so `C:/work/app` finds an entry recorded
+/// under `\\?\C:\work\app`.
+fn resolve_show_key(
+    entries: &[ListedEntry<'_>],
+    approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
+    argument: &str,
+) -> Result<String> {
+    let key = resolve_approval_key(entries, argument)?;
+    if approvals.contains_key(&key) {
+        return Ok(key);
+    }
+    let canonical = crate::config::project_key(Path::new(argument));
+    if approvals.contains_key(&canonical) {
+        return Ok(canonical);
+    }
+    // Nothing matches: keep the key as typed so the error names what was asked for.
+    Ok(key)
+}
+
 fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
     // A file that cannot be read or parsed is reported, not shown as "No builds recorded".
     let mut approvals = crate::config::load_approvals_or_error(context)?;
@@ -563,8 +583,9 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     match action.as_str() {
         "show" => {
             if params.len() < 2 {
-                bail!("usage: netc approve-builds show <number|key>");
+                bail!("usage: netc approve-builds show <number|key|path>");
             }
+            let key = resolve_show_key(&entries, &approvals, &argument)?;
             let Some(entry) = approvals.get(&key) else {
                 bail!("{key} is not an approval entry");
             };
@@ -861,6 +882,41 @@ mod tests {
             approved_at: 0,
             project,
         }
+    }
+
+    #[test]
+    fn show_finds_a_project_entry_by_a_hand_typed_path() {
+        let dir = std::env::temp_dir().join(format!("netc-show-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let recorded = crate::config::project_key(&dir);
+        let mut approvals = std::collections::BTreeMap::new();
+        approvals.insert(recorded.clone(), approval(true));
+        let listed = listed_entries(&approvals);
+
+        // The key the listing prints resolves as typed...
+        assert_eq!(
+            resolve_show_key(&listed, &approvals, &recorded).unwrap(),
+            recorded
+        );
+        // ...and so does the path a person would type, with forward slashes.
+        let typed = dir.to_string_lossy().replace('\\', "/");
+        assert_eq!(
+            resolve_show_key(&listed, &approvals, &typed).unwrap(),
+            recorded
+        );
+        // Numbers still pick by position.
+        assert_eq!(
+            resolve_show_key(&listed, &approvals, "1").unwrap(),
+            recorded
+        );
+        // Something that matches nothing keeps the key as typed, so the error names it.
+        assert_eq!(
+            resolve_show_key(&listed, &approvals, "nope@1.0.0").unwrap(),
+            "nope@1.0.0"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
