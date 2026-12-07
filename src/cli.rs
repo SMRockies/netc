@@ -423,21 +423,17 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
         crate::config::ApprovalStatus::Approved => "approved",
         crate::config::ApprovalStatus::Denied => "denied",
     };
-    if entry.project {
+    // The row shape is the same for every entry; only the trailing detail differs.
+    let detail = if entry.project {
         // Keyed by the project path: these are the project's own netc.json scripts,
         // not a package tarball.
-        println!(
-            "  [{number}] {status:<9}{key} {}",
-            util::dim("(project scripts)")
-        );
+        format!(" {}", util::dim("(project scripts)"))
     } else if entry.integrity.is_empty() {
-        println!("  [{number}] {status:<9}{key}");
+        String::new()
     } else {
-        println!(
-            "  [{number}] {status:<9}{key} (integrity: {})",
-            entry.integrity
-        );
-    }
+        format!(" (integrity: {})", entry.integrity)
+    };
+    println!("  [{number}] {status:<9}{key}{detail}");
 }
 
 /// Resolves the `approve`/`deny` argument: a number printed by the listing picks that
@@ -757,24 +753,24 @@ mod tests {
         let package = String::from("core-js@3.51.0");
         let project_entry = approval(true);
         let package_entry = approval(false);
-        let pending = vec![(&path, &project_entry), (&package, &package_entry)];
+        let listed = vec![(&path, &project_entry), (&package, &package_entry)];
 
         // List numbers are 1-based, matching what `netc approve-builds` prints.
-        assert_eq!(resolve_approval_key(&pending, "1").unwrap(), path.as_str());
+        assert_eq!(resolve_approval_key(&listed, "1").unwrap(), path.as_str());
         assert_eq!(
-            resolve_approval_key(&pending, "2").unwrap(),
+            resolve_approval_key(&listed, "2").unwrap(),
             package.as_str()
         );
 
         // A named entry still resolves, and is not mistaken for a number.
         assert_eq!(
-            resolve_approval_key(&pending, "core-js@3.51.0").unwrap(),
+            resolve_approval_key(&listed, "core-js@3.51.0").unwrap(),
             "core-js@3.51.0"
         );
 
         // Numbers off either end are reported instead of being treated as keys.
-        assert!(resolve_approval_key(&pending, "3").is_err());
-        assert!(resolve_approval_key(&pending, "0").is_err());
+        assert!(resolve_approval_key(&listed, "3").is_err());
+        assert!(resolve_approval_key(&listed, "0").is_err());
         assert!(resolve_approval_key(&[], "1").is_err());
     }
 
