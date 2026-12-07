@@ -435,6 +435,11 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
                 installed.len(),
                 drift.len()
             );
+            // Non-zero so a CI step can gate on it: a missing entry and an edited one are
+            // both findings, and an empty report is the only clean outcome.
+            if broken > 0 || !drift.is_empty() {
+                return Ok(1);
+            }
             Ok(0)
         }
         other => bail!("unknown store command \"{other}\" (try path, list, prune, verify)"),

@@ -72,6 +72,10 @@ fn verify_reports_an_entry_edited_after_its_scripts_ran() {
     let files = run(&["store", "verify"]);
     let files_out = String::from_utf8_lossy(&files.stdout);
     assert!(
+        !files.status.success(),
+        "a changed entry must fail the check so CI can gate on it"
+    );
+    assert!(
         files_out.contains("demo@1.0.0 changed since its decision was recorded"),
         "the edited entry should be named: {files_out}"
     );
@@ -102,8 +106,25 @@ fn verify_reports_an_entry_edited_after_its_scripts_ran() {
         "a changed script should be named as well: {scripts_out}"
     );
 
-    // A store with nothing approved reports nothing, and the command never fails on drift.
-    assert!(scripts.status.success());
+    // A changed script fails the check too.
+    assert!(
+        !scripts.status.success(),
+        "a changed script must fail the check: {scripts_out}"
+    );
+
+    // So does an entry that is gone from the store.
+    let entry_dir = code.parent().expect("the entry's directory").to_path_buf();
+    std::fs::remove_dir_all(&entry_dir).expect("removing the entry");
+    let missing = run(&["store", "verify"]);
+    let missing_out = String::from_utf8_lossy(&missing.stdout);
+    assert!(
+        !missing.status.success(),
+        "a missing entry must fail the check: {missing_out}"
+    );
+    assert!(
+        missing_out.contains("is missing from the store"),
+        "the missing entry should be named: {missing_out}"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }

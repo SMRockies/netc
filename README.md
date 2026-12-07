@@ -198,7 +198,8 @@ the links to other store entries and netc's own install record are not part of i
 
 That check only runs while a package's scripts have not run yet, so an entry edited after the
 build is found with `netc store verify` instead: it lists every entry whose scripts or files
-no longer match the decision recorded for it, and changes nothing. `netc add --force`
+no longer match the decision recorded for it, and changes nothing. It exits non-zero when
+anything is missing or changed, so a CI step can gate on it. `netc add --force`
 reinstalls the published tarball; otherwise approving the copy that is on disk records the
 new one as the decision.
 
