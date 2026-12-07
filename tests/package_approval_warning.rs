@@ -3,17 +3,10 @@
 //! extracted for the first time, and a cached one whose scripts still have not run. When
 //! `approved.json` cannot be read, both must report that and leave the file alone, because
 //! writing a pending entry over it would discard the decisions it still holds.
-//!
-//! The registry is faked over loopback, so the test never touches npm and can serve a
-//! package that carries a `postinstall`.
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpListener;
-use std::path::Path;
-use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+mod support;
+
+use support::{netc, FakeRegistry};
 
 /// What a hand-damaged approvals file looks like: a truncated write.
 const CORRUPT: &str = "{ \"left-pad@1.0.0\": ";
@@ -21,104 +14,10 @@ const CORRUPT: &str = "{ \"left-pad@1.0.0\": ";
 /// The sentence both pending-approval sites print when the file cannot be read.
 const UNRECORDED: &str = "could not file this install for approval";
 
-/// A gzipped tarball laid out the way npm publishes one: everything under `package/`.
-fn demo_tarball() -> Vec<u8> {
-    let package_json = r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"postinstall":"echo SHOULD-NOT-RUN"}}"#;
-    let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-    let mut builder = tar::Builder::new(encoder);
-    for (path, body) in [
-        ("package/package.json", package_json),
-        ("package/index.js", "module.exports = 1;\n"),
-    ] {
-        let mut header = tar::Header::new_gnu();
-        header.set_size(body.len() as u64);
-        header.set_mode(0o644);
-        builder
-            .append_data(&mut header, path, body.as_bytes())
-            .expect("writing tarball entry");
-    }
-    let gzip = builder.into_inner().expect("finishing gzip");
-    gzip.finish().expect("finishing the tarball")
-}
-
-fn packument(base: &str) -> String {
-    format!(
-        r#"{{"dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"name":"demo","version":"1.0.0","dist":{{"tarball":"{base}/demo/-/demo-1.0.0.tgz"}}}}}}}}"#
-    )
-}
-
-/// Serves `demo@1.0.0` on a loopback port for the lifetime of the value.
-struct FakeRegistry {
-    base: String,
-    stop: Arc<AtomicBool>,
-}
-
-impl FakeRegistry {
-    fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("binding a loopback port");
-        let base = format!("http://{}", listener.local_addr().expect("local address"));
-        listener
-            .set_nonblocking(true)
-            .expect("making the listener non-blocking");
-        let stop = Arc::new(AtomicBool::new(false));
-        let tarball = demo_tarball();
-        let server_base = base.clone();
-        let server_stop = Arc::clone(&stop);
-        std::thread::spawn(move || {
-            while !server_stop.load(Ordering::Relaxed) {
-                let Ok((mut stream, _)) = listener.accept() else {
-                    std::thread::sleep(Duration::from_millis(5));
-                    continue;
-                };
-                let mut reader = BufReader::new(stream.try_clone().expect("cloning the stream"));
-                let mut request = String::new();
-                let _ = reader.read_line(&mut request);
-                let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let (body, content_type) = if path.ends_with(".tgz") {
-                    (tarball.clone(), "application/octet-stream")
-                } else {
-                    (packument(&server_base).into_bytes(), "application/json")
-                };
-                let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-                let _ = stream.flush();
-            }
-        });
-        Self { base, stop }
-    }
-}
-
-impl Drop for FakeRegistry {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-    }
-}
-
-fn netc(home: &Path, registry: &str, project: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_netc"))
-        .arg("--home")
-        .arg(home)
-        .arg("--registry")
-        .arg(registry)
-        .args(args)
-        .current_dir(project)
-        // A store location from the developer's own environment must not leak in.
-        .env_remove("NETC_HOME")
-        .env_remove("NETC_REGISTRY")
-        .env_remove("NETC_OFFLINE")
-        .output()
-        .expect("running the netc binary")
-}
-
 #[test]
 fn a_broken_approved_json_is_reported_at_both_pending_approval_sites() {
     let registry = FakeRegistry::start();
-    let root = std::env::temp_dir().join(format!("netc-approval-warning-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = support::temp_root("warning");
     let home = root.join("home");
     let project = root.join("project");
     std::fs::create_dir_all(&home).expect("creating the fake home");
