@@ -109,6 +109,14 @@ impl FakeRegistry {
         )])
     }
 
+    /// One package whose approved install script fails, so a run can end badly on purpose.
+    pub fn start_with_failing_script() -> Self {
+        Self::serve(vec![(
+            "1.0.0",
+            r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"install":"exit 1"}}"#,
+        )])
+    }
+
     fn serve(fixtures: Vec<(&str, &str)>) -> Self {
         let served: Vec<Served> = fixtures
             .into_iter()

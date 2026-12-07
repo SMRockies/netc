@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries, `verify` reports entries that changed since their decision |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit; `log` lists what has actually run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -92,6 +92,8 @@ Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`,
     tmp\                        staging area for installs in progress
   bin\                          shims for `netc add -g` tools
   global.json                   globally installed tools
+  approved.json                 what may run, and why
+  executions.log                what actually ran, one line per event
   approved.json                 build approvals, keyed name@version or project path
   registry.json                 which project roots pin each name@version
   netc-home.json                store schema and device identity
@@ -186,6 +188,13 @@ at the keyboard agreeing to it. Treat it like any other code that runs on your m
 it in review — and know that installing in a repository that commits one runs the builds it
 approves. `netc install --ignore-scripts` is the way out when you would rather nothing run
 until you have looked.
+
+`netc approve-builds log` prints what has actually executed on this machine: one line per
+lifecycle event, oldest last, with its key (`name@version`, or the project path), the event,
+whether it succeeded and with what exit code, and a digest of the scripts it ran. Every event
+netc runs appends a line to `executions.log` in the netc home — appended, never rewritten, and
+written even when the event fails, so the log answers "did this build run here" rather than
+"may it". The last 50 lines are shown; the rest stay in the file.
 
 `netc approve-builds --check` prints the pending rows and exits 1, so a CI step can refuse a
 build that would otherwise skip scripts silently. It reads the same file every other command

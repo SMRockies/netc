@@ -347,6 +347,7 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
         project.name.clone()
     };
     scripts::run_project_scripts(
+        Some(context),
         dir,
         &name,
         &project.version,

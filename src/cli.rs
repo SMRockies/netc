@@ -654,6 +654,62 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
     Ok(argument.to_string())
 }
 
+/// How many runs the log listing shows before it summarises the rest.
+const EXECUTIONS_SHOWN: usize = 50;
+
+/// Prints what has actually run, oldest last, straight from the append-only log. This is the
+/// answer to "what executed on this machine", which neither the approvals file nor the store
+/// can give: they only say what may run.
+fn print_executions(context: &Context) -> Result<u8> {
+    let path = crate::audit::log_path(context);
+    let log = crate::audit::read(&path)?;
+    if log.unreadable > 0 {
+        eprintln!(
+            "{} {} has {} line(s) that could not be read",
+            util::yellow("netc: warn:"),
+            crate::audit::LOG_FILE,
+            log.unreadable
+        );
+    }
+    if log.entries.is_empty() {
+        println!(
+            "{}",
+            util::dim("no lifecycle scripts have run on this machine")
+        );
+        return Ok(0);
+    }
+    let skipped = log.entries.len().saturating_sub(EXECUTIONS_SHOWN);
+    for execution in &log.entries[skipped..] {
+        let outcome = if execution.ok {
+            "ok".to_string()
+        } else {
+            match execution.code {
+                Some(code) => format!("failed ({code})"),
+                None => "terminated".to_string(),
+            }
+        };
+        let fingerprint: String = execution.scripts.chars().take(8).collect();
+        let pinned = format!("scripts {fingerprint}");
+        println!(
+            "{} {}  {:<28} {:<11} {} {}",
+            util::date_from_unix(execution.at),
+            util::time_from_unix(execution.at),
+            execution.key,
+            execution.event,
+            outcome,
+            util::dim(&pinned),
+        );
+    }
+    if skipped > 0 {
+        let note = format!(
+            "{skipped} earlier run(s) — the whole log is {}",
+            path.display()
+        );
+        println!("{}", util::dim(&note));
+    }
+    Ok(0)
+}
+
 /// The project this command runs in: the nearest directory with a `netc.json`.
 fn current_project_root() -> Option<std::path::PathBuf> {
     let dir = std::env::current_dir().ok()?;
@@ -734,6 +790,9 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     let action = params[0].to_lowercase();
     if action == "forget" {
         return forget_approvals(context, flags.stale, &approvals, &entries, params.get(1));
+    }
+    if action == "log" {
+        return print_executions(context);
     }
     if action == "export" {
         let Some(root) = current_project_root() else {
@@ -1130,6 +1189,7 @@ MACHINE COMMANDS
   netc approve-builds [--pending] list and approve/deny lifecycle scripts
   netc approve-builds show <n>    print the scripts an entry would run
   netc approve-builds export      write netc.approvals.json, so CI and teammates share decisions
+  netc approve-builds log         show what lifecycle scripts have actually run
   netc approve-builds forget <n>  drop an entry nothing refers to any more
   netc approve-builds forget --stale  drop every entry nothing refers to
   netc doctor                     diagnose the store, links and PATH

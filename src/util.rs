@@ -160,6 +160,18 @@ pub fn date_from_unix(secs: i64) -> String {
     format!("{year:04}-{month:02}-{day:02}")
 }
 
+/// A UTC clock time (`HH:MM:SS`) for epoch seconds, for records where the day is not enough
+/// and a date crate would still be a heavy dependency for one column.
+pub fn time_from_unix(secs: i64) -> String {
+    let of_day = secs.rem_euclid(86_400);
+    format!(
+        "{:02}:{:02}:{:02}",
+        of_day / 3_600,
+        (of_day % 3_600) / 60,
+        of_day % 60
+    )
+}
+
 /// Prepends `entries` to the process `PATH`.
 pub fn prepend_path(entries: &[PathBuf]) -> std::ffi::OsString {
     let mut paths = entries.to_vec();

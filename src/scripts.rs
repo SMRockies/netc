@@ -62,18 +62,80 @@ pub fn install_events(scripts: &BTreeMap<String, String>) -> Vec<(&'static str, 
         .collect()
 }
 
+/// A digest of the gated scripts, in gate order, so an execution can be tied to the exact set
+/// an approval recorded.
+pub fn scripts_fingerprint(scripts: &BTreeMap<String, String>) -> String {
+    let mut canonical = String::new();
+    for (event, body) in install_events(scripts) {
+        canonical.push_str(event);
+        canonical.push('\0');
+        canonical.push_str(body);
+        canonical.push('\0');
+    }
+    util::digest_hex(&canonical)
+}
+
+/// Appends the run to the device's execution log, when there is a log to write to. The record
+/// is a witness: a failure to write it is reported and never fails a build that already ran.
+fn record(
+    context: Option<&crate::config::Context>,
+    key: &str,
+    event: &str,
+    scripts: &BTreeMap<String, String>,
+    status: &std::process::ExitStatus,
+) {
+    let Some(context) = context else {
+        return;
+    };
+    let execution = crate::audit::Execution {
+        at: util::now_secs_i64(),
+        key: key.to_string(),
+        event: event.to_string(),
+        scripts: scripts_fingerprint(scripts),
+        ok: status.success(),
+        code: status.code(),
+    };
+    if let Err(error) = crate::audit::append(&crate::audit::log_path(context), &execution) {
+        eprintln!(
+            "{} could not record the run in {}: {error}",
+            util::yellow("netc: warn:"),
+            crate::audit::LOG_FILE
+        );
+    }
+}
+
+/// Fails the install when an event did not succeed, with the shell's own vocabulary.
+fn check_status(
+    name: &str,
+    version: &str,
+    event: &str,
+    status: &std::process::ExitStatus,
+) -> Result<()> {
+    if status.success() {
+        return Ok(());
+    }
+    match status.code() {
+        Some(code) => bail!("{name}@{version} {event} failed with exit code {code}"),
+        None => bail!("{name}@{version} {event} was terminated"),
+    }
+}
+
 /// Runs `preinstall`, `install` and `postinstall` from a package's `scripts` map.
 /// Returns how many events actually ran.
 pub fn run_install_scripts(
+    context: Option<&crate::config::Context>,
     dir: &Path,
     name: &str,
     version: &str,
     scripts: &BTreeMap<String, String>,
     extra_bins: &[PathBuf],
 ) -> Result<usize> {
+    let key = format!("{name}@{version}");
     let mut ran = 0;
     for (event, script) in install_events(scripts) {
-        run_event(dir, name, version, event, script, extra_bins)?;
+        let status = run_event(dir, name, version, event, script, extra_bins)?;
+        record(context, &key, event, scripts, &status);
+        check_status(name, version, event, &status)?;
         ran += 1;
     }
     Ok(ran)
@@ -81,6 +143,7 @@ pub fn run_install_scripts(
 
 /// Runs one project-level event from `netc.json`, if it is defined and non-empty.
 pub fn run_project_scripts(
+    context: Option<&crate::config::Context>,
     dir: &Path,
     name: &str,
     version: &str,
@@ -95,7 +158,16 @@ pub fn run_project_scripts(
     else {
         return Ok(false);
     };
-    run_event(dir, name, version, event, script, extra_bins)?;
+    let status = run_event(dir, name, version, event, script, extra_bins)?;
+    // A project entry is keyed by its path, which is what a decision names.
+    record(
+        context,
+        &crate::config::project_key(dir),
+        event,
+        scripts,
+        &status,
+    );
+    check_status(name, version, event, &status)?;
     Ok(true)
 }
 
@@ -106,7 +178,7 @@ fn run_event(
     event: &str,
     script: &str,
     extra_bins: &[PathBuf],
-) -> Result<()> {
+) -> Result<std::process::ExitStatus> {
     let mut path_entries = vec![dir.join("node_modules").join(".bin")];
     for bin in extra_bins {
         if !path_entries.contains(bin) {
@@ -127,16 +199,9 @@ fn run_event(
         .env("npm_config_user_agent", USER_AGENT)
         .env("INIT_CWD", &init_cwd)
         .env("PATH", util::prepend_path(&path_entries));
-    let status = command
+    command
         .status()
-        .with_context(|| format!("running {event} for {name}@{version}"))?;
-    if status.success() {
-        return Ok(());
-    }
-    match status.code() {
-        Some(code) => bail!("{name}@{version} {event} failed with exit code {code}"),
-        None => bail!("{name}@{version} {event} was terminated"),
-    }
+        .with_context(|| format!("running {event} for {name}@{version}"))
 }
 
 /// The shell npm uses: `cmd /S /C` on Windows, `sh -c` elsewhere.
@@ -218,7 +283,7 @@ mod tests {
     fn runs_script_inside_package_dir() {
         let dir = temp_dir("run");
         let scripts = script("postinstall", "echo ok > out.txt");
-        let ran = run_install_scripts(&dir, "demo", "1.0.0", &scripts, &[]).unwrap();
+        let ran = run_install_scripts(None, &dir, "demo", "1.0.0", &scripts, &[]).unwrap();
         assert_eq!(ran, 1);
         let out = fs::read_to_string(dir.join("out.txt")).unwrap();
         assert_eq!(out.trim(), "ok");
@@ -234,7 +299,7 @@ mod tests {
             "echo \"$npm_lifecycle_event $npm_package_name@$npm_package_version\" > env.txt"
         };
         let scripts = script("postinstall", body);
-        run_install_scripts(&dir, "demo", "1.0.0", &scripts, &[]).unwrap();
+        run_install_scripts(None, &dir, "demo", "1.0.0", &scripts, &[]).unwrap();
         let out = fs::read_to_string(dir.join("env.txt")).unwrap();
         assert_eq!(out.trim(), "postinstall demo@1.0.0");
         let _ = util::remove_path(&dir);
@@ -244,7 +309,7 @@ mod tests {
     fn failing_script_names_the_package_and_event() {
         let dir = temp_dir("fail");
         let scripts = script("install", "exit 3");
-        let error = run_install_scripts(&dir, "broken", "2.0.0", &scripts, &[]).unwrap_err();
+        let error = run_install_scripts(None, &dir, "broken", "2.0.0", &scripts, &[]).unwrap_err();
         let text = error.to_string();
         assert!(text.contains("broken@2.0.0"), "{text}");
         assert!(text.contains("install"), "{text}");
@@ -256,8 +321,12 @@ mod tests {
     fn project_scripts_skip_missing_and_blank_events() {
         let dir = temp_dir("project");
         let scripts = BTreeMap::from([("postinstall".to_string(), "  ".to_string())]);
-        assert!(!run_project_scripts(&dir, "app", "0.1.0", &scripts, "postinstall", &[]).unwrap());
-        assert!(!run_project_scripts(&dir, "app", "0.1.0", &scripts, "preinstall", &[]).unwrap());
+        assert!(
+            !run_project_scripts(None, &dir, "app", "0.1.0", &scripts, "postinstall", &[]).unwrap()
+        );
+        assert!(
+            !run_project_scripts(None, &dir, "app", "0.1.0", &scripts, "preinstall", &[]).unwrap()
+        );
         let _ = util::remove_path(&dir);
     }
 }

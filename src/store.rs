@@ -533,6 +533,7 @@ fn install_package(
         && crate::config::scripts_approved(context, name, version, integrity.as_deref(), &snapshot);
     if scripts_allowed {
         scripts::run_install_scripts(
+            Some(context),
             &staging,
             name,
             version,
@@ -637,6 +638,7 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
     meta.scripts = scripts::package_scripts(dir)?;
     if !scripts::install_events(&meta.scripts).is_empty() {
         scripts::run_install_scripts(
+            Some(context),
             dir,
             &meta.name,
             &meta.version,

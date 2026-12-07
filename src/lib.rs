@@ -17,6 +17,7 @@
 //!     global.json   tools installed with `netc install -g`
 //! ```
 
+pub mod audit;
 pub mod cli;
 pub mod config;
 pub mod installer;
