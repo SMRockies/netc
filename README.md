@@ -178,7 +178,14 @@ them on a machine that has not decided anything yet, so a teammate and a CI runn
 what the project already reviewed, and `--check` passes there without anyone approving by
 hand. A decision made on the machine wins over the file: it cannot lift a local denial, and an
 entry without an integrity in it is ignored rather than trusted. Keys are sorted, so a review
-sees only the approvals that actually moved.
+sees only the approvals that actually moved, and `netc install` warns when the file no longer
+matches what this machine has approved — that is when `export` needs running again.
+
+That is the part worth being careful about: a committed file makes a build run without anyone
+at the keyboard agreeing to it. Treat it like any other code that runs on your machine — read
+it in review — and know that installing in a repository that commits one runs the builds it
+approves. `netc install --ignore-scripts` is the way out when you would rather nothing run
+until you have looked.
 
 `netc approve-builds --check` prints the pending rows and exits 1, so a CI step can refuse a
 build that would otherwise skip scripts silently. It reads the same file every other command

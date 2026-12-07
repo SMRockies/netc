@@ -339,6 +339,38 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
     Ok(adopted)
 }
 
+/// Packages this machine has approved that the project's committed file does not carry, or
+/// carries differently — `export` has not been run since the decision. Empty when the file
+/// matches, when there is no file, or when there is no lockfile to compare against.
+pub fn stale_project_approvals(context: &Context, project_root: &Path) -> Result<Vec<String>> {
+    let path = project_approvals_path(project_root);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let file = util::read_json_opt::<ProjectApprovals>(&path)?
+        .ok_or_else(|| anyhow!("{} is empty", path.display()))?;
+    let Some(lock) = crate::manifest::load_lock(project_root)? else {
+        return Ok(Vec::new());
+    };
+    let approvals = load_approvals(context);
+    let mut stale = Vec::new();
+    for key in lock.packages.keys() {
+        let Some(entry) = approvals.get(key) else {
+            continue;
+        };
+        if entry.project || entry.status != ApprovalStatus::Approved || entry.integrity.is_empty() {
+            continue;
+        }
+        let carried = file.approvals.get(key).is_some_and(|approval| {
+            approval.integrity == entry.integrity && approval.scripts == entry.scripts
+        });
+        if !carried {
+            stale.push(key.clone());
+        }
+    }
+    Ok(stale)
+}
+
 /// Writes the project's decisions: every approved package the lockfile pins, with the tarball
 /// and scripts recorded here, so a teammate or a CI job starts where the repository says it
 /// should. Keys are sorted, so a review only sees what actually moved.
@@ -1114,6 +1146,81 @@ mod tests {
         util::write_json(&project_approvals_path(&project), &unpinned).unwrap();
         assert_eq!(apply_project_approvals(&context, &project).unwrap(), 0);
         assert!(!load_approvals(&context).contains_key("other@1.0.0"));
+    }
+
+    #[test]
+    fn a_committed_file_that_missed_a_decision_is_reported() {
+        use crate::manifest::{LockPackage, Lockfile};
+
+        let context = test_context("stale-file");
+        let project = context.home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let mut scripts = BTreeMap::new();
+        scripts.insert("install".to_string(), "echo built".to_string());
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(scripts.clone()),
+        )
+        .unwrap();
+        decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
+        let lock = Lockfile {
+            lockfile_version: 1,
+            store_version: STORE_VERSION.to_string(),
+            importers: BTreeMap::new(),
+            packages: BTreeMap::from([(
+                "demo@1.0.0".to_string(),
+                LockPackage {
+                    name: "demo".to_string(),
+                    version: "1.0.0".to_string(),
+                    integrity: Some("sha512-a".to_string()),
+                    resolved: None,
+                    bin: BTreeMap::new(),
+                    dependencies: BTreeMap::new(),
+                },
+            )]),
+        };
+        crate::manifest::save_lock(&project, &lock).unwrap();
+        // No file at all is not a stale file: there is nothing to keep up to date.
+        assert!(stale_project_approvals(&context, &project)
+            .unwrap()
+            .is_empty());
+
+        let mut file = ProjectApprovals::default();
+        util::write_json(&project_approvals_path(&project), &file).unwrap();
+        assert_eq!(
+            stale_project_approvals(&context, &project).unwrap(),
+            vec!["demo@1.0.0".to_string()],
+            "an approval the file does not carry is out of date"
+        );
+
+        file.approvals.insert(
+            "demo@1.0.0".to_string(),
+            ProjectApproval {
+                integrity: "sha512-a".to_string(),
+                scripts: scripts.clone(),
+            },
+        );
+        util::write_json(&project_approvals_path(&project), &file).unwrap();
+        assert!(stale_project_approvals(&context, &project)
+            .unwrap()
+            .is_empty());
+
+        // A file that pins other bytes is out of date too.
+        file.approvals.insert(
+            "demo@1.0.0".to_string(),
+            ProjectApproval {
+                integrity: "sha512-b".to_string(),
+                scripts: scripts.clone(),
+            },
+        );
+        util::write_json(&project_approvals_path(&project), &file).unwrap();
+        assert_eq!(
+            stale_project_approvals(&context, &project).unwrap(),
+            vec!["demo@1.0.0".to_string()]
+        );
     }
 
     #[test]

@@ -670,7 +670,30 @@ fn adopt_project_approvals(context: &Context) {
     };
     if let Err(error) = crate::config::apply_project_approvals(context, &root) {
         eprintln!("{} {error}", util::yellow("netc: warn:"));
+        return;
     }
+    // The file is only useful while it matches what this machine decided; saying so is what
+    // makes `export` a step people remember after approving something new.
+    let stale = match crate::config::stale_project_approvals(context, &root) {
+        Ok(stale) => stale,
+        Err(error) => {
+            eprintln!("{} {error}", util::yellow("netc: warn:"));
+            return;
+        }
+    };
+    if stale.is_empty() {
+        return;
+    }
+    let mut listed = stale.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
+    if stale.len() > 3 {
+        listed.push_str(&format!(" and {} more", stale.len() - 3));
+    }
+    eprintln!(
+        "{} {} is out of date for {listed} (approved here, missing or different there); run \
+         `netc approve-builds export` to update it",
+        util::yellow("netc: warn:"),
+        crate::config::PROJECT_APPROVALS
+    );
 }
 
 fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {

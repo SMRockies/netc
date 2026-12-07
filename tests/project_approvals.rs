@@ -86,6 +86,28 @@ fn a_committed_file_satisfies_the_gate_on_another_machine() {
         String::from_utf8_lossy(&check.stdout)
     );
 
+    // A file that fell behind this machine's decisions is called out, so `export` is not
+    // forgotten after approving something new.
+    std::fs::write(
+        project.join("netc.approvals.json"),
+        "{\"version\":1,\"approvals\":{}}",
+    )
+    .expect("emptying the approvals file");
+    let stale = netc(&second, &registry.base, &project, &["install"]);
+    let stale_err = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        stale.status.success(),
+        "a stale file is a warning, not a failure: {stale_err}"
+    );
+    assert!(
+        stale_err.contains("netc.approvals.json is out of date for demo@1.0.0"),
+        "the out-of-date file should be reported: {stale_err}"
+    );
+    assert!(
+        stale_err.contains("netc approve-builds export"),
+        "the warning should say how to fix it: {stale_err}"
+    );
+
     // The same project without the file leaves the gate closed on a third device.
     std::fs::remove_file(project.join("netc.approvals.json")).expect("removing the file");
     let third = root.join("home-c");
