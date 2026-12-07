@@ -176,7 +176,9 @@ entry or read a half-written file.
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval
 revocable: `deny` on an approved package keeps its scripts off at the next fresh install,
-though a build that already ran inside the store entry stays built.
+though a build that already ran inside the store entry stays built. An entry with no recorded
+integrity cannot be approved at all: without a pin the decision would cover whatever tarball
+that version serves next, so `approve` refuses it and says to reinstall or deny it instead.
 
 `--pending` hides the entries that were already decided, so the listing stays short on a
 long-lived device. Numbers remain positions in the full list, so a number read from

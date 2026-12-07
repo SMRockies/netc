@@ -692,6 +692,15 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 let Some(entry) = approvals.get_mut(&key) else {
                     bail!("{key} is not an approval entry");
                 };
+                // Without a pin the approval would cover whatever tarball this version serves
+                // next, which is exactly what an approval is meant to prevent.
+                if entry.integrity.is_empty() {
+                    bail!(
+                        "{key} has no recorded integrity, so approving it would cover any \
+                         tarball published under that version; reinstall it so its bytes can \
+                         be pinned (`netc add --force`), or deny it"
+                    );
+                }
                 entry.status = crate::config::ApprovalStatus::Approved;
                 entry.approved_at = util::now_secs_i64();
                 // The approval now covers what is on disk, so the next diff starts here.
@@ -1022,6 +1031,33 @@ mod tests {
             &[("preinstall".to_string(), "echo setup".to_string())]
         )
         .is_empty());
+    }
+
+    #[test]
+    fn approving_an_entry_without_an_integrity_is_refused() {
+        let home = std::env::temp_dir().join(format!("netc-unpinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let context = Context::load(Some(home.clone()), None, true, false).unwrap();
+        // A registry that publishes no integrity leaves the entry with nothing to pin.
+        crate::config::record_pending_approval(&context, "loose", "1.0.0", None).unwrap();
+
+        let error = command_approve_builds(
+            &context,
+            &Flags::default(),
+            &["approve".to_string(), "1".to_string()],
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("no recorded integrity"), "{error}");
+
+        // Refused, and nothing recorded: the entry is still undecided.
+        let approvals = crate::config::load_approvals_or_error(&context).unwrap();
+        assert_eq!(
+            approvals["loose@1.0.0"].status,
+            crate::config::ApprovalStatus::Pending
+        );
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
