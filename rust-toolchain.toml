@@ -1,0 +1,6 @@
+# One toolchain for everyone: CI installs this version, and rustup picks it up here too, so
+# local `cargo`/`clippy` cannot disagree with the job. Bump it with the workflow and the lint
+# fixes a new release needs.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
