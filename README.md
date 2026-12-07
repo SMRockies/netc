@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds` | list builds awaiting a decision; `approve` / `deny` takes a list number or key |
+| `netc approve-builds [--pending]` | list recorded decisions; `--pending` hides decided ones; `approve` / `deny` takes a list number or key |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -139,12 +139,18 @@ netc approve-builds                        # list every recorded decision and it
 netc approve-builds approve 1              # approve the entry numbered 1
 netc approve-builds approve express@5.1.0  # or name the entry directly
 netc approve-builds deny 2                 # deny (or revoke) the entry numbered 2
+netc approve-builds --pending              # hide entries that were already decided
 ```
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval
 revocable: `deny` on an approved package keeps its scripts off at the next fresh install,
 though a build that already ran inside the store entry stays built.
+
+`--pending` hides the entries that were already decided, so the listing stays short on a
+long-lived device. Numbers remain positions in the full list, so a number read from
+either view works in `approve` and `deny` — the hidden entries leave gaps rather than
+shifting everything after them.
 
 Decisions live in `approved.json` in the netc home and are per device, so a build you
 approve once is trusted by every project that installs it. A project's own scripts are

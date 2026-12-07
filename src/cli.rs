@@ -24,6 +24,7 @@ struct Flags {
     offline: bool,
     purge: bool,
     ignore_scripts: bool,
+    pending: bool,
     home: Option<PathBuf>,
     registry: Option<String>,
 }
@@ -47,6 +48,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--offline" => flags.offline = true,
             "--purge" => flags.purge = true,
             "--ignore-scripts" => flags.ignore_scripts = true,
+            "--pending" => flags.pending = true,
             "-h" | "--help" => return Ok((flags, vec!["help".to_string()])),
             "-v" | "--version" => return Ok((flags, vec!["version".to_string()])),
             "--home" | "--registry" | "--store" => {
@@ -125,7 +127,7 @@ pub fn run(args: Vec<String>) -> Result<u8> {
         }
         "store" => command_store(&context, &params),
         "doctor" => command_doctor(&context),
-        "approve-builds" => command_approve_builds(&context, &params),
+        "approve-builds" => command_approve_builds(&context, &flags, &params),
         other => bail!("unknown command \"{other}\" (run `netc help`)"),
     }
 }
@@ -417,6 +419,23 @@ fn listed_entries(
     approvals.iter().collect()
 }
 
+/// The rows the listing prints, as `(number, key, entry)`. The number is the entry's
+/// position in the full list even when `--pending` hides the decided ones, so a number
+/// seen in either view names the same entry.
+fn listing_rows<'a>(
+    entries: &[ListedEntry<'a>],
+    pending_only: bool,
+) -> Vec<(usize, &'a String, &'a crate::config::ApprovalEntry)> {
+    let mut rows = Vec::new();
+    for (index, (key, entry)) in entries.iter().enumerate() {
+        if pending_only && entry.status != crate::config::ApprovalStatus::Pending {
+            continue;
+        }
+        rows.push((index + 1, *key, *entry));
+    }
+    rows
+}
+
 fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalEntry) {
     let status = match entry.status {
         crate::config::ApprovalStatus::Pending => "pending",
@@ -451,17 +470,25 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
     Ok(argument.to_string())
 }
 
-fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
+fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
     let mut approvals = crate::config::load_approvals(context);
     let entries = listed_entries(&approvals);
 
     if params.is_empty() {
-        if entries.is_empty() {
-            println!("No builds recorded.");
+        let rows = listing_rows(&entries, flags.pending);
+        if rows.is_empty() {
+            println!(
+                "{}",
+                if flags.pending {
+                    "No pending approvals."
+                } else {
+                    "No builds recorded."
+                }
+            );
             return Ok(0);
         }
-        for (index, (key, entry)) in entries.iter().enumerate() {
-            print_decision_row(index + 1, key, entry);
+        for (number, key, entry) in rows {
+            print_decision_row(number, key, entry);
         }
         return Ok(0);
     }
@@ -701,7 +728,7 @@ MACHINE COMMANDS
   netc remove -g <pkg>...         remove a global tool
   netc bin                        print the directory that holds global bins
   netc store [path|list|prune|verify]
-  netc approve-builds             list and approve/deny pending lifecycle scripts
+  netc approve-builds [--pending] list and approve/deny lifecycle scripts
   netc doctor                     diagnose the store, links and PATH
 
 OPTIONS
@@ -710,6 +737,7 @@ OPTIONS
       --copy       copy packages instead of linking (last-resort fallback)
       --offline    never touch the network; fail if something is not cached
       --ignore-scripts  skip preinstall/install/postinstall scripts
+      --pending    with approve-builds, list only entries awaiting a decision
   -f, --force      re-download and re-extract
       --home <dir> override the store location (also NETC_HOME)
       --registry <url>  override the registry (also NETC_REGISTRY)
@@ -800,6 +828,25 @@ mod tests {
             resolve_approval_key(&listed, "3").unwrap(),
             "left-pad@1.0.0"
         );
+    }
+
+    #[test]
+    fn the_pending_filter_keeps_full_list_numbers() {
+        let mut approvals = std::collections::BTreeMap::new();
+        let mut approved = approval(false);
+        approved.status = crate::config::ApprovalStatus::Approved;
+        approvals.insert("aaa@1.0.0".to_string(), approved);
+        approvals.insert("bbb@1.0.0".to_string(), approval(false));
+        let listed = listed_entries(&approvals);
+
+        let rows: Vec<String> = listing_rows(&listed, true)
+            .into_iter()
+            .map(|(number, key, _)| format!("{number}:{key}"))
+            .collect();
+        assert_eq!(rows, ["2:bbb@1.0.0"]);
+        // The hidden entry keeps its place, so the number from the filtered view resolves.
+        assert_eq!(resolve_approval_key(&listed, "2").unwrap(), "bbb@1.0.0");
+        assert_eq!(listing_rows(&listed, false).len(), 2);
     }
 
     #[test]
