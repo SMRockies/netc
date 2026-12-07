@@ -744,6 +744,12 @@ fn forget_approvals(
     argument: Option<&String>,
 ) -> Result<u8> {
     let keys = if stale {
+        if argument.is_some() {
+            bail!(
+                "`forget --stale` takes no entry: it drops every entry nothing refers to; run \
+                 `netc approve-builds forget <number|key|path>` to drop one"
+            );
+        }
         stale_approvals(context, approvals)?
     } else {
         let Some(argument) = argument else {
@@ -1148,6 +1154,30 @@ mod tests {
         );
         assert!(!left.contains_key("unpinned@1.0.0"));
         assert!(!left.contains_key(&crate::config::project_key(&moved_away)));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn forget_stale_rejects_an_entry_argument() {
+        let (home, context) = forget_context("stale-argument");
+        crate::config::record_pending_approval(&context, "pkg", "1.0.0", Some("sha512-a")).unwrap();
+        let stale = Flags {
+            stale: true,
+            ..Flags::default()
+        };
+
+        // Asking for one entry and for every stale entry at once is ambiguous, not harmless.
+        let error = forget(&context, &stale, &["forget", "1"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("takes no entry"), "{error}");
+
+        let left = crate::config::load_approvals_or_error(&context).unwrap();
+        assert!(
+            left.contains_key("pkg@1.0.0"),
+            "a rejected invocation must forget nothing: {left:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&home);
     }
