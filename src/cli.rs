@@ -436,18 +436,22 @@ fn listing_rows<'a>(
     rows
 }
 
+/// The decision column: the status word, and for an approval the UTC day it was recorded,
+/// so the listing doubles as a record of what was trusted and when. A decision that is
+/// not an approval has no date worth showing (`deny` leaves `approved_at` stale), and an
+/// approval with no recorded time gets none rather than a misleading 1970-01-01.
+fn decision_column(entry: &crate::config::ApprovalEntry) -> String {
+    match entry.status {
+        crate::config::ApprovalStatus::Pending => "pending".to_string(),
+        crate::config::ApprovalStatus::Denied => "denied".to_string(),
+        crate::config::ApprovalStatus::Approved if entry.approved_at > 0 => {
+            format!("approved {}", util::date_from_unix(entry.approved_at))
+        }
+        crate::config::ApprovalStatus::Approved => "approved".to_string(),
+    }
+}
+
 fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalEntry) {
-    let status = match entry.status {
-        crate::config::ApprovalStatus::Pending => "pending",
-        crate::config::ApprovalStatus::Approved => "approved",
-        crate::config::ApprovalStatus::Denied => "denied",
-    };
-    // Only an approved entry has a recorded decision time worth showing.
-    let decided = if entry.status == crate::config::ApprovalStatus::Approved {
-        util::date_from_unix(entry.approved_at)
-    } else {
-        String::new()
-    };
     // The row shape is the same for every entry; only the trailing detail differs.
     let detail = if entry.project {
         // Keyed by the project path: these are the project's own netc.json scripts,
@@ -458,7 +462,7 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
     } else {
         format!(" (integrity: {})", entry.integrity)
     };
-    println!("  [{number}] {status:<9}{decided:<11}{key}{detail}");
+    println!("  [{number}] {:<20}{key}{detail}", decision_column(entry));
 }
 
 /// Resolves the `approve`/`deny` argument: a number printed by the listing picks that
@@ -779,6 +783,26 @@ mod tests {
             approved_at: 0,
             project,
         }
+    }
+
+    #[test]
+    fn only_approved_rows_carry_a_date() {
+        let mut approved = approval(false);
+        approved.status = crate::config::ApprovalStatus::Approved;
+        approved.approved_at = 1_700_000_000;
+        assert_eq!(decision_column(&approved), "approved 2023-11-14");
+
+        // `deny` leaves approved_at stale, so a denial must not claim an approval date.
+        let mut denied = approved.clone();
+        denied.status = crate::config::ApprovalStatus::Denied;
+        assert_eq!(decision_column(&denied), "denied");
+
+        // An approval recorded without a time is not dated to the epoch.
+        let mut untimed = approved.clone();
+        untimed.approved_at = 0;
+        assert_eq!(decision_column(&untimed), "approved");
+
+        assert_eq!(decision_column(&approval(true)), "pending");
     }
 
     #[test]
