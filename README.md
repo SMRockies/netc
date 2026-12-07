@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending]` | list recorded decisions; `--pending` hides decided ones; `approve` / `deny` takes a list number or key; `show` prints the scripts an entry would run |
+| `netc approve-builds [--pending]` | list recorded decisions; `--pending` hides decided ones; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -159,9 +159,9 @@ an entry: from the extracted store copy for a package, and from the project's ow
 is what would run — the listing's integrity only proves which tarball was trusted. The
 header repeats what the decision is pinned to (the tarball's integrity, or the scripts'
 fingerprint for a project entry, or `none recorded` when an approval was not pinned to any
-bytes), so the detail view carries both halves of the decision. `show` takes a list number,
-an entry key, or a project path: the path is canonicalised before lookup, so a hand-typed
-`C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
+bytes), so the detail view carries both halves of the decision. `approve`, `deny` and `show`
+take a list number, an entry key, or a project path; the path is canonicalised before
+lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval

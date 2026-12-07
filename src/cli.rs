@@ -528,10 +528,10 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
     Ok(argument.to_string())
 }
 
-/// The entry a `show` argument names. A number or a key resolves like any other decision; a
-/// hand-typed project path is canonicalised first, so `C:/work/app` finds an entry recorded
-/// under `\\?\C:\work\app`.
-fn resolve_show_key(
+/// The entry a decision argument names. A number or a key resolves as typed; a hand-typed
+/// project path is canonicalised with the same [`crate::config::project_key`] that records
+/// the entry, so `C:/work/app` finds one filed under `\\?\C:\work\app`.
+fn resolve_decision_key(
     entries: &[ListedEntry<'_>],
     approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
     argument: &str,
@@ -578,14 +578,15 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     } else {
         params[0].clone()
     };
-    let key = resolve_approval_key(&entries, &argument)?;
+    // A number, an entry key, or a hand-typed project path all name an entry, so `approve`,
+    // `deny` and `show` agree on what an argument refers to.
+    let key = resolve_decision_key(&entries, &approvals, &argument)?;
 
     match action.as_str() {
         "show" => {
             if params.len() < 2 {
                 bail!("usage: netc approve-builds show <number|key|path>");
             }
-            let key = resolve_show_key(&entries, &approvals, &argument)?;
             let Some(entry) = approvals.get(&key) else {
                 bail!("{key} is not an approval entry");
             };
@@ -885,7 +886,7 @@ mod tests {
     }
 
     #[test]
-    fn show_finds_a_project_entry_by_a_hand_typed_path() {
+    fn a_hand_typed_path_names_the_recorded_entry() {
         let dir = std::env::temp_dir().join(format!("netc-show-key-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -896,23 +897,24 @@ mod tests {
 
         // The key the listing prints resolves as typed...
         assert_eq!(
-            resolve_show_key(&listed, &approvals, &recorded).unwrap(),
+            resolve_decision_key(&listed, &approvals, &recorded).unwrap(),
             recorded
         );
-        // ...and so does the path a person would type, with forward slashes.
+        // ...and so does the path a person would type, with forward slashes. `approve`,
+        // `deny` and `show` all resolve their argument this way.
         let typed = dir.to_string_lossy().replace('\\', "/");
         assert_eq!(
-            resolve_show_key(&listed, &approvals, &typed).unwrap(),
+            resolve_decision_key(&listed, &approvals, &typed).unwrap(),
             recorded
         );
         // Numbers still pick by position.
         assert_eq!(
-            resolve_show_key(&listed, &approvals, "1").unwrap(),
+            resolve_decision_key(&listed, &approvals, "1").unwrap(),
             recorded
         );
         // Something that matches nothing keeps the key as typed, so the error names it.
         assert_eq!(
-            resolve_show_key(&listed, &approvals, "nope@1.0.0").unwrap(),
+            resolve_decision_key(&listed, &approvals, "nope@1.0.0").unwrap(),
             "nope@1.0.0"
         );
 
