@@ -302,7 +302,13 @@ pub fn record_pending_approval(
                     entry.integrity = value.to_string();
                     entry.status = ApprovalStatus::Pending;
                     entry.approved_at = 0;
-                    entry.scripts = baseline;
+                    // The bytes changed, not the decision's subject: what was approved for
+                    // this version is what the new tarball gets measured against. Only an
+                    // entry with no record — filed before scripts were stored — takes the
+                    // baseline.
+                    if entry.scripts.is_empty() {
+                        entry.scripts = baseline;
+                    }
                 }
                 Some(value) => entry.integrity = value.to_string(),
                 None => {}
@@ -775,6 +781,28 @@ mod tests {
         record_pending_approval(&context, "fresh", "1.0.0", Some("sha512-c"), &v2).unwrap();
         let approvals = load_approvals(&context);
         assert_eq!(approvals["fresh@1.0.0"].scripts.len(), 2);
+    }
+
+    #[test]
+    fn a_refiled_version_keeps_the_scripts_it_was_approved_with() {
+        let context = test_context("refile-scripts");
+        let mut approved = BTreeMap::new();
+        approved.insert("postinstall".to_string(), "echo one".to_string());
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-old"), &approved).unwrap();
+        decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
+
+        // The registry now serves different bytes for the same version.
+        let mut replaced = BTreeMap::new();
+        replaced.insert("postinstall".to_string(), "echo swapped".to_string());
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-new"), &replaced).unwrap();
+
+        let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Pending);
+        assert_eq!(entry.integrity, "sha512-new");
+        assert_eq!(
+            entry.scripts["postinstall"], "echo one",
+            "the diff should be against what was approved, not against the new bytes"
+        );
     }
 
     #[test]
