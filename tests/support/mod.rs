@@ -122,19 +122,33 @@ impl Drop for FakeRegistry {
     }
 }
 
-/// Runs the real binary against `home` and `registry`, inside `project`.
-pub fn netc(home: &Path, registry: &str, project: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_netc"))
+fn command(home: &Path, project: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_netc"));
+    command
         .arg("--home")
         .arg(home)
-        .arg("--registry")
-        .arg(registry)
         .args(args)
         .current_dir(project)
         // A store location from the developer's own environment must not leak in.
         .env_remove("NETC_HOME")
         .env_remove("NETC_REGISTRY")
-        .env_remove("NETC_OFFLINE")
+        .env_remove("NETC_OFFLINE");
+    command
+}
+
+/// Runs the real binary against `home` and `registry`, inside `project`.
+pub fn netc(home: &Path, registry: &str, project: &Path, args: &[&str]) -> Output {
+    command(home, project, args)
+        .arg("--registry")
+        .arg(registry)
+        .output()
+        .expect("running the netc binary")
+}
+
+/// Runs the binary offline: for project-only work that must never need a registry.
+pub fn netc_offline(home: &Path, project: &Path, args: &[&str]) -> Output {
+    command(home, project, args)
+        .arg("--offline")
         .output()
         .expect("running the netc binary")
 }
