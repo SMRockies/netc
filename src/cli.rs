@@ -513,8 +513,10 @@ fn approval_scripts(
         .collect())
 }
 
-/// Resolves the `approve`/`deny` argument: a number printed by the listing picks that
-/// entry (so a key need not be pasted), anything else is a literal key.
+/// The key of the entry a decision argument names. A number printed by the listing picks
+/// that entry (so a key need not be pasted), a key is used as typed, and a project path is
+/// canonicalised with the same [`crate::config::project_key`] that recorded it, so
+/// `C:/work/app` finds an entry filed under `\\?\C:\work\app`.
 fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<String> {
     if let Ok(number) = argument.parse::<usize>() {
         if let Some((key, _)) = entries.get(number.wrapping_sub(1)) {
@@ -522,30 +524,17 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
         }
         bail!(
             "there is no approval {number} to decide; run `netc approve-builds` to see the \
-             numbered list (or pass an entry key)"
+             numbered list (or pass an entry key or project path)"
         );
     }
-    Ok(argument.to_string())
-}
-
-/// The entry a decision argument names. A number or a key resolves as typed; a hand-typed
-/// project path is canonicalised with the same [`crate::config::project_key`] that records
-/// the entry, so `C:/work/app` finds one filed under `\\?\C:\work\app`.
-fn resolve_decision_key(
-    entries: &[ListedEntry<'_>],
-    approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
-    argument: &str,
-) -> Result<String> {
-    let key = resolve_approval_key(entries, argument)?;
-    if approvals.contains_key(&key) {
-        return Ok(key);
-    }
+    // Entries are keyed by the canonical path the recording resolved, which is not what a
+    // person types. Anything that canonicalises to itself — a package key, a bare name —
+    // was meant literally, so a failed lookup keeps it as typed and the error names it.
     let canonical = crate::config::project_key(Path::new(argument));
-    if approvals.contains_key(&canonical) {
+    if canonical != argument && entries.iter().any(|(key, _)| **key == canonical) {
         return Ok(canonical);
     }
-    // Nothing matches: keep the key as typed so the error names what was asked for.
-    Ok(key)
+    Ok(argument.to_string())
 }
 
 fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
@@ -580,7 +569,7 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     };
     // A number, an entry key, or a hand-typed project path all name an entry, so `approve`,
     // `deny` and `show` agree on what an argument refers to.
-    let key = resolve_decision_key(&entries, &approvals, &argument)?;
+    let key = resolve_approval_key(&entries, &argument)?;
 
     match action.as_str() {
         "show" => {
@@ -896,25 +885,16 @@ mod tests {
         let listed = listed_entries(&approvals);
 
         // The key the listing prints resolves as typed...
-        assert_eq!(
-            resolve_decision_key(&listed, &approvals, &recorded).unwrap(),
-            recorded
-        );
+        assert_eq!(resolve_approval_key(&listed, &recorded).unwrap(), recorded);
         // ...and so does the path a person would type, with forward slashes. `approve`,
         // `deny` and `show` all resolve their argument this way.
         let typed = dir.to_string_lossy().replace('\\', "/");
-        assert_eq!(
-            resolve_decision_key(&listed, &approvals, &typed).unwrap(),
-            recorded
-        );
+        assert_eq!(resolve_approval_key(&listed, &typed).unwrap(), recorded);
         // Numbers still pick by position.
-        assert_eq!(
-            resolve_decision_key(&listed, &approvals, "1").unwrap(),
-            recorded
-        );
+        assert_eq!(resolve_approval_key(&listed, "1").unwrap(), recorded);
         // Something that matches nothing keeps the key as typed, so the error names it.
         assert_eq!(
-            resolve_decision_key(&listed, &approvals, "nope@1.0.0").unwrap(),
+            resolve_approval_key(&listed, "nope@1.0.0").unwrap(),
             "nope@1.0.0"
         );
 
