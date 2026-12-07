@@ -189,12 +189,14 @@ pub fn ensure_package(
             // run once this exact version is approved, and running them writes to the
             // store, so take the entry's lock and re-check under it.
             if !crate::config::scripts_approved(context, name, version, meta.integrity.as_deref()) {
-                let _ = crate::config::record_pending_approval(
+                if let Err(error) = crate::config::record_pending_approval(
                     context,
                     name,
                     version,
                     meta.integrity.as_deref(),
-                );
+                ) {
+                    note_unrecorded_approval(&error);
+                }
                 note_skipped_scripts(name, version);
                 return Ok(reused(context, name, version, dir, meta));
             }
@@ -400,8 +402,11 @@ fn install_package(
     } else if has_scripts && !context.ignore_scripts {
         // This package wants to run code on install. File it for `netc approve-builds`
         // and keep the store entry script-free until a decision is recorded.
-        let _ =
-            crate::config::record_pending_approval(context, name, version, integrity.as_deref());
+        if let Err(error) =
+            crate::config::record_pending_approval(context, name, version, integrity.as_deref())
+        {
+            note_unrecorded_approval(&error);
+        }
         note_skipped_scripts(name, version);
     }
 
@@ -825,6 +830,16 @@ pub fn with_dependencies(context: &Context, roots: &BTreeSet<String>) -> Result<
         }
     }
     Ok(seen)
+}
+
+/// The pending entry could not be filed, almost always because `approved.json` cannot be
+/// read. Say so: the scripts stay skipped either way, and silence would leave nothing to
+/// approve while the file that records approvals sits unreadable.
+fn note_unrecorded_approval(error: impl std::fmt::Display) {
+    eprintln!(
+        "{} could not file this install for approval: {error:#}",
+        util::yellow("netc: warn:")
+    );
 }
 
 /// Says out loud that a package's lifecycle scripts were skipped. A gate that skips

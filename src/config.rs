@@ -252,7 +252,9 @@ pub fn record_pending_approval(
     version: &str,
     integrity: Option<&str>,
 ) -> Result<()> {
-    let mut approvals = load_approvals(context);
+    // A file that cannot be read is reported, never replaced: writing over it would discard
+    // the decisions it still holds, which a person could recover by hand.
+    let mut approvals = load_approvals_or_error(context)?;
     let key = approval_key(name, version);
     match approvals.get_mut(&key) {
         Some(entry) => match integrity {
@@ -325,7 +327,7 @@ pub fn record_pending_project(
 ) -> Result<()> {
     let key = project_key(project_root);
     let hash = project_scripts_hash(project);
-    let mut approvals = load_approvals(context);
+    let mut approvals = load_approvals_or_error(context)?;
     match approvals.get_mut(&key) {
         // Same scripts: the recorded decision still applies.
         Some(entry) if entry.integrity == hash => return Ok(()),
@@ -567,6 +569,28 @@ mod tests {
             importers: BTreeMap::new(),
             packages: map,
         }
+    }
+
+    #[test]
+    fn a_broken_approvals_file_is_not_overwritten_by_a_pending_entry() {
+        let context = test_context("pending-broken-file");
+        let broken = "{ \"left-pad@1.0.0\": ";
+        std::fs::write(approved_path(&context), broken).unwrap();
+
+        // Filing a pending entry would mean rewriting the file from a map that parsed as
+        // empty, so it reports instead and leaves the decisions there to be recovered.
+        assert!(record_pending_approval(&context, "core-js", "3.51.0", Some("sha512-x")).is_err());
+        let dir = project("broken-approvals");
+        assert!(
+            record_pending_project(&context, &dir, &project_manifest("npm run build")).is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(approved_path(&context)).unwrap(),
+            broken
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&context.home);
     }
 
     #[test]
