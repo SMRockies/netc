@@ -465,6 +465,22 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
     println!("  [{number}] {:<20}{key}{detail}", decision_column(entry));
 }
 
+/// What a decision is pinned to, and what to call it: a package approval pins a tarball,
+/// a project approval pins the fingerprint of its scripts. An entry with neither approved
+/// any bytes, which is worth saying rather than printing a blank.
+fn pin_line(entry: &crate::config::ApprovalEntry) -> (&'static str, String) {
+    let label = if entry.project {
+        "scripts fingerprint"
+    } else {
+        "integrity"
+    };
+    if entry.integrity.is_empty() {
+        (label, "none recorded".to_string())
+    } else {
+        (label, entry.integrity.clone())
+    }
+}
+
 /// The lifecycle scripts an entry would run, so a decision can be made on the code itself
 /// rather than on a tarball hash. A package is read from its extracted store copy, which is
 /// the code that would run; a project entry re-reads its own `netc.json`.
@@ -552,7 +568,11 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             let Some(entry) = approvals.get(&key) else {
                 bail!("{key} is not an approval entry");
             };
+            // Both halves of the decision: the artifact that was trusted, then the code it
+            // would run.
             println!("{} {}", util::bold(&key), decision_column(entry));
+            let (label, pinned) = pin_line(entry);
+            println!("  {}: {pinned}", util::dim(label));
             let scripts = approval_scripts(context, &key, entry)?;
             if scripts.is_empty() {
                 println!(
@@ -841,6 +861,29 @@ mod tests {
             approved_at: 0,
             project,
         }
+    }
+
+    #[test]
+    fn show_names_what_the_decision_is_pinned_to() {
+        let mut package = approval(false);
+        // No integrity means the approval was not pinned to any bytes: say so.
+        assert_eq!(
+            pin_line(&package),
+            ("integrity", "none recorded".to_string())
+        );
+        package.integrity = "sha512-7bDKx".to_string();
+        assert_eq!(
+            pin_line(&package),
+            ("integrity", "sha512-7bDKx".to_string())
+        );
+
+        // A project entry pins its scripts' fingerprint, so it is not called an integrity.
+        let mut project = approval(true);
+        project.integrity = "3f9a".to_string();
+        assert_eq!(
+            pin_line(&project),
+            ("scripts fingerprint", "3f9a".to_string())
+        );
     }
 
     #[test]

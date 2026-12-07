@@ -156,7 +156,10 @@ small audit trail of what was trusted, and when.
 `netc approve-builds show 2` prints the `preinstall`, `install` and `postinstall` bodies of
 an entry: from the extracted store copy for a package, and from the project's own
 `netc.json` for a project entry. It is the same selection the gate makes, so what it shows
-is what would run — the listing's integrity only proves which tarball was trusted.
+is what would run — the listing's integrity only proves which tarball was trusted. The
+header repeats what the decision is pinned to (the tarball's integrity, or the scripts'
+fingerprint for a project entry, or `none recorded` when an approval was not pinned to any
+bytes), so the detail view carries both halves of the decision.
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval
