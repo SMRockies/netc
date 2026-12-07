@@ -69,7 +69,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc which <bin>` | print where a bin resolves from |
 | `netc add -g <pkg>...` | install a tool once for the whole device |
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
-| `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
+| `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries, `verify` reports entries that changed since their decision |
 | `netc doctor` | store size, link support, PATH status |
 | `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
@@ -195,6 +195,12 @@ scripts run, the extracted package must match the decision — its lifecycle scr
 digest of every file in it — so an entry edited after it was approved goes back to pending
 and its scripts are skipped. The tree is only hashed for packages that would run something;
 the links to other store entries and netc's own install record are not part of it.
+
+That check only runs while a package's scripts have not run yet, so an entry edited after the
+build is found with `netc store verify` instead: it lists every entry whose scripts or files
+no longer match the decision recorded for it, and changes nothing. `netc add --force`
+reinstalls the published tarball; otherwise approving the copy that is on disk records the
+new one as the decision.
 
 `--pending` hides the entries that were already decided, so the listing stays short on a
 long-lived device. Numbers remain positions in the full list, so a number read from

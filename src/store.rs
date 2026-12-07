@@ -206,6 +206,52 @@ pub fn read_meta(context: &Context, name: &str, version: &str) -> Result<Option<
     util::read_json_opt(&meta_path(context, name, version))
 }
 
+/// A store entry whose copy no longer matches the decision recorded for it.
+pub struct Drift {
+    pub name: String,
+    pub version: String,
+    /// The scripts on disk are not the ones the decision recorded.
+    pub scripts: bool,
+    /// Something else in the entry changed.
+    pub tree: bool,
+}
+
+/// Entries that differ from their recorded decision. The gate only looks before a package's
+/// scripts run, so an entry edited after that is found here instead. Nothing is changed or
+/// removed: the report is the whole answer.
+pub fn drifted(context: &Context) -> Result<Vec<Drift>> {
+    let approvals = crate::config::load_approvals(context);
+    let mut found = Vec::new();
+    for meta in list_installed(context)? {
+        let key = crate::config::approval_key(&meta.name, &meta.version);
+        let Some(entry) = approvals.get(&key) else {
+            continue;
+        };
+        // Entries recorded before scripts and trees were hashed have nothing to compare
+        // against, and an entry that recorded neither says nothing about its copy.
+        if entry.scripts.is_empty() && entry.tree.is_empty() {
+            continue;
+        }
+        let dir = package_dir(context, &meta.name, &meta.version);
+        let Ok(declared) = scripts::package_scripts(&dir) else {
+            // An unreadable entry is reported as missing rather than as changed.
+            continue;
+        };
+        let scripts_changed =
+            !entry.scripts.is_empty() && entry.scripts != scripts::gated_map(&declared);
+        let tree_changed = !entry.tree.is_empty() && entry.tree != tree_digest(&dir)?;
+        if scripts_changed || tree_changed {
+            found.push(Drift {
+                name: meta.name,
+                version: meta.version,
+                scripts: scripts_changed,
+                tree: tree_changed,
+            });
+        }
+    }
+    Ok(found)
+}
+
 pub fn list_installed(context: &Context) -> Result<Vec<PackageMeta>> {
     let mut packages = Vec::new();
     let Ok(entries) = fs::read_dir(&context.meta_dir) else {

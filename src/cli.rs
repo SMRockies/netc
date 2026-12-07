@@ -404,7 +404,37 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
                     );
                 }
             }
-            println!("{} packages checked, {broken} broken", installed.len());
+            // The gate stops checking once a package's scripts have run, so entries edited
+            // afterwards are only ever found here. Verified against what the decision
+            // recorded; nothing is repaired, moved or deleted.
+            let drift = store::drifted(context)?;
+            for entry in &drift {
+                let what = match (entry.scripts, entry.tree) {
+                    (true, true) => "its scripts and other files changed",
+                    (true, false) => "its scripts changed",
+                    _ => "other files changed",
+                };
+                println!(
+                    "{} {}@{} changed since its decision was recorded ({what})",
+                    util::yellow("?"),
+                    entry.name,
+                    entry.version
+                );
+            }
+            if !drift.is_empty() {
+                println!(
+                    "{}",
+                    util::dim(
+                        "entries are left in place: `netc add --force <name>@<version>` restores \
+                         the published tarball, or approve the copy that is on disk now"
+                    )
+                );
+            }
+            println!(
+                "{} packages checked, {broken} broken, {} changed since their decision",
+                installed.len(),
+                drift.len()
+            );
             Ok(0)
         }
         other => bail!("unknown store command \"{other}\" (try path, list, prune, verify)"),

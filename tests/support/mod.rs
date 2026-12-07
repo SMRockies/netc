@@ -100,6 +100,15 @@ impl FakeRegistry {
         Self::serve(vec![("1.0.0", PACKAGE_JSON_V1), ("2.0.0", PACKAGE_JSON_V2)])
     }
 
+    /// One package whose install script runs anywhere: `echo` is a builtin of both shells
+    /// netc uses, so the scripts can be approved and actually run in a test.
+    pub fn start_with_runnable_script() -> Self {
+        Self::serve(vec![(
+            "1.0.0",
+            r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"install":"echo built"}}"#,
+        )])
+    }
+
     fn serve(fixtures: Vec<(&str, &str)>) -> Self {
         let served: Vec<Served> = fixtures
             .into_iter()
