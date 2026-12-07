@@ -194,16 +194,17 @@ fn approved_path(context: &Context) -> PathBuf {
     context.home.join("approved.json")
 }
 
-/// Load the approvals map from disk.
+/// Load the approvals map for a gate. A file that cannot be read or parsed is treated as
+/// "nothing is approved", which is the safe side for scripts: unapproved code does not run.
 pub fn load_approvals(context: &Context) -> BTreeMap<String, ApprovalEntry> {
-    if let Ok(data) = std::fs::read_to_string(&approved_path(context)) {
-        match serde_json::from_str::<BTreeMap<String, ApprovalEntry>>(&data) {
-            Ok(map) => map,
-            Err(_) => BTreeMap::new(),
-        }
-    } else {
-        BTreeMap::new()
-    }
+    load_approvals_or_error(context).unwrap_or_default()
+}
+
+/// The same map, but a file that cannot be read or parsed is an error rather than an empty
+/// map. `approve-builds` uses this: an empty map would have it report "No builds recorded",
+/// which reads as nothing needing approval when the truth is that the file is broken.
+pub fn load_approvals_or_error(context: &Context) -> Result<BTreeMap<String, ApprovalEntry>> {
+    Ok(util::read_json_opt(&approved_path(context))?.unwrap_or_default())
 }
 
 /// Save the approvals map to disk.
@@ -566,6 +567,20 @@ mod tests {
             importers: BTreeMap::new(),
             packages: map,
         }
+    }
+
+    #[test]
+    fn a_malformed_approvals_file_is_reported_not_read_as_empty() {
+        let context = test_context("malformed-approvals");
+        // No file yet: an empty map is the truth here, not a failure.
+        assert!(load_approvals_or_error(&context).unwrap().is_empty());
+
+        std::fs::write(approved_path(&context), "{ \"pkg@1.0.0\": ").unwrap();
+        // The gate still fails closed, so nothing unapproved can run...
+        assert!(load_approvals(&context).is_empty());
+        // ...but the listing path can report the file instead of "No builds recorded".
+        let error = load_approvals_or_error(&context).unwrap_err().to_string();
+        assert!(error.contains("approved.json"), "unexpected error: {error}");
     }
 
     fn decide(context: &Context, key: &str, status: ApprovalStatus) {

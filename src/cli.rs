@@ -481,7 +481,8 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
 }
 
 fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
-    let mut approvals = crate::config::load_approvals(context);
+    // A file that cannot be read or parsed is reported, not shown as "No builds recorded".
+    let mut approvals = crate::config::load_approvals_or_error(context)?;
     let entries = listed_entries(&approvals);
 
     if params.is_empty() {
