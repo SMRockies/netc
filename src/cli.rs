@@ -465,6 +465,38 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
     println!("  [{number}] {:<20}{key}{detail}", decision_column(entry));
 }
 
+/// The lifecycle scripts an entry would run, so a decision can be made on the code itself
+/// rather than on a tarball hash. A package is read from its extracted store copy, which is
+/// the code that would run; a project entry re-reads its own `netc.json`.
+fn approval_scripts(
+    context: &Context,
+    key: &str,
+    entry: &crate::config::ApprovalEntry,
+) -> Result<Vec<(String, String)>> {
+    let scripts = if entry.project {
+        let project = manifest::load(Path::new(key))?
+            .ok_or_else(|| anyhow!("{key} has no netc.json any more"))?;
+        project.scripts
+    } else {
+        let (name, version) = key
+            .rsplit_once('@')
+            .ok_or_else(|| anyhow!("\"{key}\" is not a name@version entry"))?;
+        let dir = store::package_dir(context, name, version);
+        if !dir.is_dir() {
+            bail!(
+                "{key} is not in the store, so its scripts are unknown; run `netc install` \
+                 to fetch it first"
+            );
+        }
+        scripts::package_scripts(&dir)?
+    };
+    // The same selection the gate makes, so what is shown is exactly what would run.
+    Ok(scripts::install_events(&scripts)
+        .into_iter()
+        .map(|(event, body)| (event.to_string(), body.to_string()))
+        .collect())
+}
+
 /// Resolves the `approve`/`deny` argument: a number printed by the listing picks that
 /// entry (so a key need not be pasted), anything else is a literal key.
 fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<String> {
@@ -513,6 +545,30 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     let key = resolve_approval_key(&entries, &argument)?;
 
     match action.as_str() {
+        "show" => {
+            if params.len() < 2 {
+                bail!("usage: netc approve-builds show <number|key>");
+            }
+            let Some(entry) = approvals.get(&key) else {
+                bail!("{key} is not an approval entry");
+            };
+            println!("{} {}", util::bold(&key), decision_column(entry));
+            let scripts = approval_scripts(context, &key, entry)?;
+            if scripts.is_empty() {
+                println!(
+                    "{}",
+                    util::dim("  no preinstall, install or postinstall scripts")
+                );
+                return Ok(0);
+            }
+            for (event, body) in scripts {
+                println!("  {event}:");
+                for line in body.lines() {
+                    println!("    {line}");
+                }
+            }
+            return Ok(0);
+        }
         "approve" => {
             let Some(entry) = approvals.get_mut(&key) else {
                 bail!("{key} is not an approval entry");
@@ -740,6 +796,7 @@ MACHINE COMMANDS
   netc bin                        print the directory that holds global bins
   netc store [path|list|prune|verify]
   netc approve-builds [--pending] list and approve/deny lifecycle scripts
+  netc approve-builds show <n>    print the scripts an entry would run
   netc doctor                     diagnose the store, links and PATH
 
 OPTIONS
@@ -784,6 +841,56 @@ mod tests {
             approved_at: 0,
             project,
         }
+    }
+
+    #[test]
+    fn show_reads_the_scripts_an_entry_would_run() {
+        let home = std::env::temp_dir().join(format!("netc-show-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let context = Context::load(Some(home.clone()), None, true, false).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("netc-show-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("netc.json"),
+            r#"{"name":"demo","version":"0.0.0","private":true,"scripts":{"preinstall":"echo pre","test":"echo test","postinstall":"echo one\necho two"}}"#,
+        )
+        .unwrap();
+        let project = manifest::load(&dir).unwrap().unwrap();
+        let mut entry = approval(true);
+        entry.integrity = crate::config::project_scripts_hash(&project);
+        let shown = approval_scripts(&context, &crate::config::project_key(&dir), &entry).unwrap();
+        // Only the gated events, in npm's order: `test` is a `netc run` helper, not a gate.
+        assert_eq!(
+            shown,
+            [
+                ("preinstall".to_string(), "echo pre".to_string()),
+                ("postinstall".to_string(), "echo one\necho two".to_string()),
+            ]
+        );
+
+        // A package entry shows the code in its extracted store copy.
+        let stored = store::package_dir(&context, "demo", "1.0.0");
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::write(
+            stored.join("package.json"),
+            r#"{"name":"demo","scripts":{"install":"node-gyp rebuild"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            approval_scripts(&context, "demo@1.0.0", &approval(false)).unwrap(),
+            [("install".to_string(), "node-gyp rebuild".to_string())]
+        );
+
+        // A tarball that is not in the store has no readable scripts: say so, never guess.
+        let error = approval_scripts(&context, "missing@2.0.0", &approval(false))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("not in the store"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&home);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

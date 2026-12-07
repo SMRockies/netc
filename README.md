@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending]` | list recorded decisions; `--pending` hides decided ones; `approve` / `deny` takes a list number or key |
+| `netc approve-builds [--pending]` | list recorded decisions; `--pending` hides decided ones; `approve` / `deny` takes a list number or key; `show` prints the scripts an entry would run |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -140,6 +140,7 @@ netc approve-builds approve 1              # approve the entry numbered 1
 netc approve-builds approve express@5.1.0  # or name the entry directly
 netc approve-builds deny 2                 # deny (or revoke) the entry numbered 2
 netc approve-builds --pending              # hide entries that were already decided
+netc approve-builds show 2                 # print the scripts entry 2 would run
 ```
 
 ```console
@@ -151,6 +152,11 @@ $ netc approve-builds
 
 Approved rows carry the date the decision was recorded (UTC), so the listing doubles as a
 small audit trail of what was trusted, and when.
+
+`netc approve-builds show 2` prints the `preinstall`, `install` and `postinstall` bodies of
+an entry: from the extracted store copy for a package, and from the project's own
+`netc.json` for a project entry. It is the same selection the gate makes, so what it shows
+is what would run — the listing's integrity only proves which tarball was trusted.
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval
