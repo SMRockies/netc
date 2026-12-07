@@ -188,13 +188,22 @@ pub fn ensure_package(
             // The entry is complete but its lifecycle scripts have not run. They only
             // run once this exact version is approved, and running them writes to the
             // store, so take the entry's lock and re-check under it.
-            if !crate::config::scripts_approved(context, name, version, meta.integrity.as_deref()) {
+            // What the entry would run now, read from the extracted package rather than
+            // from the marker: a store copy can be edited after the decision was recorded.
+            let declared = scripts::package_scripts(&dir)?;
+            if !crate::config::scripts_approved(
+                context,
+                name,
+                version,
+                meta.integrity.as_deref(),
+                &declared,
+            ) {
                 if let Err(error) = crate::config::record_pending_approval(
                     context,
                     name,
                     version,
                     meta.integrity.as_deref(),
-                    &scripts::gated_map(&meta.scripts),
+                    &scripts::gated_map(&declared),
                 ) {
                     note_unrecorded_approval(&error);
                 }
@@ -391,7 +400,13 @@ fn install_package(
         .and_then(|dist| dist.integrity.clone());
     let scripts_allowed = has_scripts
         && !context.ignore_scripts
-        && crate::config::scripts_approved(context, name, version, integrity.as_deref());
+        && crate::config::scripts_approved(
+            context,
+            name,
+            version,
+            integrity.as_deref(),
+            &package_scripts,
+        );
     if scripts_allowed {
         scripts::run_install_scripts(
             &staging,
@@ -492,11 +507,10 @@ impl Drop for StagingDir {
 /// Runs the pending lifecycle scripts of a cached store entry and records that they
 /// are done. Used when the entry was created with `--ignore-scripts`.
 fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) -> Result<()> {
-    // Store entries written by older netc versions have no scripts map; recover it
-    // from the extracted package.json so their scripts are not skipped forever.
-    if meta.scripts.is_empty() {
-        meta.scripts = scripts::package_scripts(dir)?;
-    }
+    // Run what is on disk — the same scripts the gate compared to the approval — rather
+    // than whatever the marker claims, so an edited store copy cannot run as approved.
+    // Entries written by older netc versions recover their map here too.
+    meta.scripts = scripts::package_scripts(dir)?;
     if !scripts::install_events(&meta.scripts).is_empty() {
         scripts::run_install_scripts(
             dir,

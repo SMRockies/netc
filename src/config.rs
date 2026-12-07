@@ -263,12 +263,19 @@ pub fn scripts_approved(
     name: &str,
     version: &str,
     integrity: Option<&str>,
+    scripts: &BTreeMap<String, String>,
 ) -> bool {
     let approvals = load_approvals(context);
     let Some(entry) = approvals.get(&approval_key(name, version)) else {
         return false;
     };
     if entry.status != ApprovalStatus::Approved {
+        return false;
+    }
+    // The decision covers the tarball and the scripts recorded with it. A store copy that
+    // was edited after that is not what was approved, even if the tarball's integrity still
+    // matches what the marker claims.
+    if !entry.scripts.is_empty() && entry.scripts != crate::scripts::gated_map(scripts) {
         return false;
     }
     match integrity {
@@ -310,7 +317,20 @@ pub fn record_pending_approval(
                         entry.scripts = baseline;
                     }
                 }
-                Some(value) => entry.integrity = value.to_string(),
+                Some(value) => {
+                    entry.integrity = value.to_string();
+                    let current = crate::scripts::gated_map(scripts);
+                    if entry.scripts.is_empty() {
+                        // Filed before scripts were recorded: adopt them, so the next run
+                        // has something to verify against.
+                        entry.scripts = current;
+                    } else if entry.scripts != current {
+                        // Same tarball, different code: the decision no longer describes
+                        // what would run, so it is filed again rather than kept.
+                        entry.status = ApprovalStatus::Pending;
+                        entry.approved_at = 0;
+                    }
+                }
                 None => {}
             },
             None => {
@@ -806,13 +826,75 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_edited_after_approval_is_not_covered_by_it() {
+        let context = test_context("edited-copy");
+        let mut approved = BTreeMap::new();
+        approved.insert("postinstall".to_string(), "echo one".to_string());
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &approved).unwrap();
+        decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
+        assert!(scripts_approved(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &approved
+        ));
+
+        // The tarball's integrity is unchanged, but the extracted scripts are not the ones
+        // that were approved.
+        let mut edited = approved.clone();
+        edited.insert("postinstall".to_string(), "echo evil".to_string());
+        assert!(
+            !scripts_approved(&context, "demo", "1.0.0", Some("sha512-a"), &edited),
+            "a store copy edited after the decision is not approved"
+        );
+
+        // Filing it again re-pends the entry but keeps the approved scripts, so `show`
+        // still prints what the edit changed.
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &edited).unwrap();
+        let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Pending);
+        assert_eq!(entry.scripts["postinstall"], "echo one");
+    }
+
+    #[test]
+    fn a_version_with_no_recorded_scripts_still_verifies_on_integrity() {
+        // Entries filed before scripts were stored keep working: they learn the scripts on
+        // the next install instead of going pending for a change nothing made.
+        let context = test_context("legacy-entry");
+        let mut scripts = BTreeMap::new();
+        scripts.insert("postinstall".to_string(), "echo one".to_string());
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
+        decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
+        assert!(scripts_approved(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &scripts
+        ));
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &scripts).unwrap();
+        let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Approved);
+        assert_eq!(entry.scripts["postinstall"], "echo one");
+    }
+
+    #[test]
     fn approvals_are_pending_until_approved_and_pinned_to_integrity() {
         let context = test_context("approval");
         assert!(!scripts_approved(
             &context,
             "left-pad",
             "1.0.0",
-            Some("sha512-a")
+            Some("sha512-a"),
+            &Default::default()
         ));
 
         record_pending_approval(
@@ -830,7 +912,8 @@ mod tests {
             &context,
             "left-pad",
             "1.0.0",
-            Some("sha512-a")
+            Some("sha512-a"),
+            &Default::default()
         ));
 
         decide(&context, "left-pad@1.0.0", ApprovalStatus::Approved);
@@ -838,21 +921,24 @@ mod tests {
             &context,
             "left-pad",
             "1.0.0",
-            Some("sha512-a")
+            Some("sha512-a"),
+            &Default::default()
         ));
         // A different tarball for the same version is not covered by the approval.
         assert!(!scripts_approved(
             &context,
             "left-pad",
             "1.0.0",
-            Some("sha512-b")
+            Some("sha512-b"),
+            &Default::default()
         ));
         // Neither is another version.
         assert!(!scripts_approved(
             &context,
             "left-pad",
             "1.0.1",
-            Some("sha512-a")
+            Some("sha512-a"),
+            &Default::default()
         ));
 
         let _ = std::fs::remove_dir_all(&context.home);
@@ -874,7 +960,8 @@ mod tests {
             &context,
             "sharp",
             "0.33.0",
-            Some("sha512-a")
+            Some("sha512-a"),
+            &Default::default()
         ));
 
         record_pending_approval(
@@ -905,7 +992,13 @@ mod tests {
         )
         .unwrap();
         decide(&context, "pkg@1.0.0", ApprovalStatus::Approved);
-        assert!(scripts_approved(&context, "pkg", "1.0.0", Some("sha512-a")));
+        assert!(scripts_approved(
+            &context,
+            "pkg",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default()
+        ));
 
         record_pending_approval(
             &context,
@@ -922,13 +1015,15 @@ mod tests {
             &context,
             "pkg",
             "1.0.0",
-            Some("sha512-a")
+            Some("sha512-a"),
+            &Default::default()
         ));
         assert!(!scripts_approved(
             &context,
             "pkg",
             "1.0.0",
-            Some("sha512-b")
+            Some("sha512-b"),
+            &Default::default()
         ));
 
         let _ = std::fs::remove_dir_all(&context.home);

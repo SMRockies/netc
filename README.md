@@ -190,6 +190,9 @@ revocable: `deny` on an approved package keeps its scripts off at the next fresh
 though a build that already ran inside the store entry stays built. An entry with no recorded
 integrity cannot be approved at all: without a pin the decision would cover whatever tarball
 that version serves next, so `approve` refuses it and says to reinstall or deny it instead.
+The pin is checked against the store copy too, not only against the install record: before
+scripts run, the scripts read from the extracted package must match the decision, so an entry
+edited after it was approved goes back to pending and its scripts are skipped.
 
 `--pending` hides the entries that were already decided, so the listing stays short on a
 long-lived device. Numbers remain positions in the full list, so a number read from
