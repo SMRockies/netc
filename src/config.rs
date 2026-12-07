@@ -207,13 +207,49 @@ pub fn load_approvals_or_error(context: &Context) -> Result<BTreeMap<String, App
     Ok(util::read_json_opt(&approved_path(context))?.unwrap_or_default())
 }
 
-/// Save the approvals map to disk.
+/// Distinguishes temporary files written by one process.
+static SAVE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Save the approvals map to disk. Written beside the file and renamed into place, so a
+/// reader in another process never sees a half-written map while an install is filing one.
 pub fn save_approvals(
     context: &Context,
     approvals: &BTreeMap<String, ApprovalEntry>,
 ) -> Result<()> {
-    let data = serde_json::to_string_pretty(approvals)?;
-    std::fs::write(&approved_path(context), data)?;
+    let path = approved_path(context);
+    // Unique per write, not merely per process: a writer must not depend on the lock being
+    // held to avoid colliding with another writer's temporary file.
+    let temporary = context.home.join(format!(
+        "approved.json.{}.{}.tmp",
+        std::process::id(),
+        SAVE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    util::write_text(&temporary, &serde_json::to_string_pretty(approvals)?)?;
+    if let Err(error) = std::fs::rename(&temporary, &path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error).with_context(|| format!("moving approvals into {}", path.display()));
+    }
+    Ok(())
+}
+
+/// Path to the lock that serialises approvals writes.
+fn approvals_lock_path(context: &Context) -> PathBuf {
+    context.home.join("approved.json.lock")
+}
+
+/// Applies `change` to the approvals map as one locked read-modify-write, so two installs
+/// filing pending entries cannot lose each other's write to the last one. The change says
+/// whether it left anything to save. A file that cannot be read is reported, never
+/// replaced: writing over it would discard the decisions it still holds.
+pub fn update_approvals(
+    context: &Context,
+    change: impl FnOnce(&mut BTreeMap<String, ApprovalEntry>) -> Result<bool>,
+) -> Result<()> {
+    let _lock = crate::lock::FileLock::acquire(&approvals_lock_path(context), "approved.json")?;
+    let mut approvals = load_approvals_or_error(context)?;
+    if change(&mut approvals)? {
+        save_approvals(context, &approvals)?;
+    }
     Ok(())
 }
 
@@ -252,35 +288,34 @@ pub fn record_pending_approval(
     version: &str,
     integrity: Option<&str>,
 ) -> Result<()> {
-    // A file that cannot be read is reported, never replaced: writing over it would discard
-    // the decisions it still holds, which a person could recover by hand.
-    let mut approvals = load_approvals_or_error(context)?;
     let key = approval_key(name, version);
-    match approvals.get_mut(&key) {
-        Some(entry) => match integrity {
-            // A different tarball for the same version: the earlier decision was about
-            // other code, so it no longer applies.
-            Some(value) if !entry.integrity.is_empty() && entry.integrity != value => {
-                entry.integrity = value.to_string();
-                entry.status = ApprovalStatus::Pending;
-                entry.approved_at = 0;
+    update_approvals(context, |approvals| {
+        match approvals.get_mut(&key) {
+            Some(entry) => match integrity {
+                // A different tarball for the same version: the earlier decision was about
+                // other code, so it no longer applies.
+                Some(value) if !entry.integrity.is_empty() && entry.integrity != value => {
+                    entry.integrity = value.to_string();
+                    entry.status = ApprovalStatus::Pending;
+                    entry.approved_at = 0;
+                }
+                Some(value) => entry.integrity = value.to_string(),
+                None => {}
+            },
+            None => {
+                approvals.insert(
+                    key,
+                    ApprovalEntry {
+                        integrity: integrity.unwrap_or_default().to_string(),
+                        status: ApprovalStatus::Pending,
+                        approved_at: 0,
+                        project: false,
+                    },
+                );
             }
-            Some(value) => entry.integrity = value.to_string(),
-            None => {}
-        },
-        None => {
-            approvals.insert(
-                key,
-                ApprovalEntry {
-                    integrity: integrity.unwrap_or_default().to_string(),
-                    status: ApprovalStatus::Pending,
-                    approved_at: 0,
-                    project: false,
-                },
-            );
         }
-    }
-    save_approvals(context, &approvals)
+        Ok(true)
+    })
 }
 
 /// The lifecycle events a project runs from its own `netc.json`.
@@ -327,29 +362,31 @@ pub fn record_pending_project(
 ) -> Result<()> {
     let key = project_key(project_root);
     let hash = project_scripts_hash(project);
-    let mut approvals = load_approvals_or_error(context)?;
-    match approvals.get_mut(&key) {
-        // Same scripts: the recorded decision still applies.
-        Some(entry) if entry.integrity == hash => return Ok(()),
-        // The scripts changed, so the earlier decision was about other code.
-        Some(entry) => {
-            entry.integrity = hash;
-            entry.status = ApprovalStatus::Pending;
-            entry.approved_at = 0;
+    update_approvals(context, |approvals| {
+        match approvals.get_mut(&key) {
+            // Same scripts: the recorded decision still applies, so nothing to save.
+            Some(entry) if entry.integrity == hash => Ok(false),
+            // The scripts changed, so the earlier decision was about other code.
+            Some(entry) => {
+                entry.integrity = hash;
+                entry.status = ApprovalStatus::Pending;
+                entry.approved_at = 0;
+                Ok(true)
+            }
+            None => {
+                approvals.insert(
+                    key,
+                    ApprovalEntry {
+                        integrity: hash,
+                        status: ApprovalStatus::Pending,
+                        approved_at: 0,
+                        project: true,
+                    },
+                );
+                Ok(true)
+            }
         }
-        None => {
-            approvals.insert(
-                key,
-                ApprovalEntry {
-                    integrity: hash,
-                    status: ApprovalStatus::Pending,
-                    approved_at: 0,
-                    project: true,
-                },
-            );
-        }
-    }
-    save_approvals(context, &approvals)
+    })
 }
 
 /// Path to the per-device project registry file.
@@ -605,6 +642,40 @@ mod tests {
         // ...but the listing path can report the file instead of "No builds recorded".
         let error = load_approvals_or_error(&context).unwrap_err().to_string();
         assert!(error.contains("approved.json"), "unexpected error: {error}");
+    }
+
+    #[test]
+    fn concurrent_pending_entries_do_not_lose_each_other() {
+        let context = test_context("concurrent-approvals");
+        let home = context.home.clone();
+        // Every thread reads, changes and writes the same file. Without the lock they all
+        // read the same map and the last writer wins, so almost all of these entries vanish.
+        let threads: Vec<_> = (0..24)
+            .map(|index| {
+                let home = home.clone();
+                std::thread::spawn(move || {
+                    let context = Context::load(Some(home), None, true, false).unwrap();
+                    let name = format!("pkg{index}");
+                    record_pending_approval(&context, &name, "1.0.0", Some("sha512-x")).unwrap();
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let approvals = load_approvals_or_error(&context).unwrap();
+        assert_eq!(
+            approvals.len(),
+            24,
+            "entries were lost: {:?}",
+            approvals.keys().collect::<Vec<_>>()
+        );
+        for index in 0..24 {
+            assert!(approvals.contains_key(&format!("pkg{index}@1.0.0")));
+        }
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     fn decide(context: &Context, key: &str, status: ApprovalStatus) {

@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending]` | list recorded decisions; `--pending` hides decided ones; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -141,6 +141,7 @@ netc approve-builds approve express@5.1.0  # or name the entry directly
 netc approve-builds deny 2                 # deny (or revoke) the entry numbered 2
 netc approve-builds --pending              # hide entries that were already decided
 netc approve-builds show 2                 # print the scripts entry 2 would run
+netc approve-builds --check                # exit non-zero while anything is pending
 ```
 
 ```console
@@ -162,6 +163,12 @@ fingerprint for a project entry, or `none recorded` when an approval was not pin
 bytes), so the detail view carries both halves of the decision. `approve`, `deny` and `show`
 take a list number, an entry key, or a project path; the path is canonicalised before
 lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
+
+`netc approve-builds --check` prints the pending rows and exits 1, so a CI step can refuse a
+build that would otherwise skip scripts silently. It reads the same file every other command
+does, and writes to that file — a decision or a newly filed pending entry — happen under a
+lock and are renamed into place, so two installs running at once cannot drop each other's
+entry or read a half-written file.
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval

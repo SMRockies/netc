@@ -25,6 +25,7 @@ struct Flags {
     purge: bool,
     ignore_scripts: bool,
     pending: bool,
+    check: bool,
     home: Option<PathBuf>,
     registry: Option<String>,
 }
@@ -49,6 +50,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--purge" => flags.purge = true,
             "--ignore-scripts" => flags.ignore_scripts = true,
             "--pending" => flags.pending = true,
+            "--check" => flags.check = true,
             "-h" | "--help" => return Ok((flags, vec!["help".to_string()])),
             "-v" | "--version" => return Ok((flags, vec!["version".to_string()])),
             "--home" | "--registry" | "--store" => {
@@ -539,15 +541,16 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
 
 fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
     // A file that cannot be read or parsed is reported, not shown as "No builds recorded".
-    let mut approvals = crate::config::load_approvals_or_error(context)?;
+    let approvals = crate::config::load_approvals_or_error(context)?;
     let entries = listed_entries(&approvals);
 
     if params.is_empty() {
-        let rows = listing_rows(&entries, flags.pending);
+        // `--check` is the same view CI needs, with the pending count as an exit status.
+        let rows = listing_rows(&entries, flags.pending || flags.check);
         if rows.is_empty() {
             println!(
                 "{}",
-                if flags.pending {
+                if flags.pending || flags.check {
                     "No pending approvals."
                 } else {
                     "No builds recorded."
@@ -555,8 +558,16 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             );
             return Ok(0);
         }
+        let pending = rows.len();
         for (number, key, entry) in rows {
             print_decision_row(number, key, entry);
+        }
+        if flags.check {
+            eprintln!(
+                "{} {pending} build(s) need approval (run `netc approve-builds`)",
+                util::yellow("netc:")
+            );
+            return Ok(1);
         }
         return Ok(0);
     }
@@ -601,20 +612,26 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             return Ok(0);
         }
         "approve" => {
-            let Some(entry) = approvals.get_mut(&key) else {
-                bail!("{key} is not an approval entry");
-            };
-            entry.status = crate::config::ApprovalStatus::Approved;
-            entry.approved_at = util::now_secs_i64();
-            crate::config::save_approvals(context, &approvals)?;
+            // Decided under the lock: a concurrent install filing an entry must not be lost
+            // by this write, nor this decision lost by its.
+            crate::config::update_approvals(context, |approvals| {
+                let Some(entry) = approvals.get_mut(&key) else {
+                    bail!("{key} is not an approval entry");
+                };
+                entry.status = crate::config::ApprovalStatus::Approved;
+                entry.approved_at = util::now_secs_i64();
+                Ok(true)
+            })?;
             println!("Approved: {key}");
         }
         "deny" => {
-            let Some(entry) = approvals.get_mut(&key) else {
-                bail!("{key} is not an approval entry");
-            };
-            entry.status = crate::config::ApprovalStatus::Denied;
-            crate::config::save_approvals(context, &approvals)?;
+            crate::config::update_approvals(context, |approvals| {
+                let Some(entry) = approvals.get_mut(&key) else {
+                    bail!("{key} is not an approval entry");
+                };
+                entry.status = crate::config::ApprovalStatus::Denied;
+                Ok(true)
+            })?;
             println!("Denied: {key}");
         }
         _ => bail!("unknown action {action}, use \"approve\" or \"deny\""),
@@ -837,6 +854,7 @@ OPTIONS
       --offline    never touch the network; fail if something is not cached
       --ignore-scripts  skip preinstall/install/postinstall scripts
       --pending    with approve-builds, list only entries awaiting a decision
+      --check      with approve-builds, exit non-zero while anything is pending (CI)
   -f, --force      re-download and re-extract
       --home <dir> override the store location (also NETC_HOME)
       --registry <url>  override the registry (also NETC_REGISTRY)
@@ -872,6 +890,35 @@ mod tests {
             approved_at: 0,
             project,
         }
+    }
+
+    #[test]
+    fn check_fails_while_anything_is_pending() {
+        let home = std::env::temp_dir().join(format!("netc-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let context = Context::load(Some(home.clone()), None, true, false).unwrap();
+        let check = Flags {
+            check: true,
+            ..Flags::default()
+        };
+
+        // Nothing recorded: nothing for CI to complain about.
+        assert_eq!(command_approve_builds(&context, &check, &[]).unwrap(), 0);
+
+        crate::config::record_pending_approval(&context, "core-js", "3.51.0", Some("sha512-a"))
+            .unwrap();
+        // A skipped script is invisible to a build's exit status, so the check supplies one.
+        assert_eq!(command_approve_builds(&context, &check, &[]).unwrap(), 1);
+
+        // A recorded decision clears the gate.
+        let decide = ["approve".to_string(), "1".to_string()];
+        assert_eq!(
+            command_approve_builds(&context, &check, &decide).unwrap(),
+            0
+        );
+        assert_eq!(command_approve_builds(&context, &check, &[]).unwrap(), 0);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
