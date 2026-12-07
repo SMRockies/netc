@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -142,6 +142,7 @@ netc approve-builds deny 2                 # deny (or revoke) the entry numbered
 netc approve-builds --pending              # hide entries that were already decided
 netc approve-builds show 2                 # print the scripts entry 2 would run
 netc approve-builds --check                # exit non-zero while anything is pending
+netc approve-builds forget --stale         # drop approvals nothing refers to any more
 ```
 
 ```console
@@ -172,6 +173,13 @@ build that would otherwise skip scripts silently. It reads the same file every o
 does, and writes to that file — a decision or a newly filed pending entry — happen under a
 lock and are renamed into place, so two installs running at once cannot drop each other's
 entry or read a half-written file.
+
+`netc approve-builds forget <n>` drops one entry, and `forget --stale` drops every entry that
+no longer decides anything: a project whose directory is gone, or a version no live project
+pins and the store no longer holds. Forgetting is housekeeping rather than revocation — the
+next install files the entry again, and its scripts stay skipped until someone approves them
+— so the file stops growing with every version ever installed. An unreadable `registry.json`
+is reported and only gone projects are forgotten, since it cannot say what is still pinned.
 
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval

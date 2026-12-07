@@ -492,17 +492,24 @@ pub fn registry_is_readable(context: &Context) -> bool {
     }
 }
 
-/// Drops registry records whose project directory is gone, or whose project no longer
-/// pins that version, and returns the keys a live project still references.
-pub fn prune_registry(context: &Context) -> Result<(usize, usize, BTreeSet<String>)> {
+/// The registry records that still describe something, and what reconciliation dropped.
+struct LiveRegistry {
+    kept: BTreeMap<String, RegistryEntry>,
+    dropped_projects: usize,
+    dropped_entries: usize,
+}
+
+/// Reconciles the registry, dropping projects whose directory is gone or whose project no
+/// longer pins the version. `None` when `registry.json` cannot be trusted, so a caller never
+/// reads "nothing is live" out of a file that could not be parsed.
+fn reconcile_registry(context: &Context) -> Result<Option<LiveRegistry>> {
     if !registry_is_readable(context) {
         // Nothing trustworthy to reconcile against. Leave the file for an install to
         // rebuild instead of reconciling the store against an empty registry.
-        return Ok((0, 0, BTreeSet::new()));
+        return Ok(None);
     }
     let registry = load_registry(context);
     let mut kept: BTreeMap<String, RegistryEntry> = BTreeMap::new();
-    let mut live: BTreeSet<String> = BTreeSet::new();
     let mut dropped_projects = 0usize;
     let mut dropped_entries = 0usize;
 
@@ -523,12 +530,30 @@ pub fn prune_registry(context: &Context) -> Result<(usize, usize, BTreeSet<Strin
             dropped_entries += 1;
             continue;
         }
-        live.insert(key.clone());
         kept.insert(key, entry);
     }
 
-    save_registry(context, &kept)?;
-    Ok((dropped_projects, dropped_entries, live))
+    Ok(Some(LiveRegistry {
+        kept,
+        dropped_projects,
+        dropped_entries,
+    }))
+}
+
+/// Keys a live project still pins, for callers that only read. `None` means the registry is
+/// unreadable, which is not the same as "nothing is pinned".
+pub fn live_registry_keys(context: &Context) -> Result<Option<BTreeSet<String>>> {
+    Ok(reconcile_registry(context)?.map(|live| live.kept.into_keys().collect()))
+}
+
+/// Drops the records reconciliation rejected and returns the keys a live project still pins.
+pub fn prune_registry(context: &Context) -> Result<(usize, usize, BTreeSet<String>)> {
+    let Some(live) = reconcile_registry(context)? else {
+        return Ok((0, 0, BTreeSet::new()));
+    };
+    let referenced = live.kept.keys().cloned().collect();
+    save_registry(context, &live.kept)?;
+    Ok((live.dropped_projects, live.dropped_entries, referenced))
 }
 
 /// One installed version in the per-device registry.

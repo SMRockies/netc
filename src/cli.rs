@@ -26,6 +26,7 @@ struct Flags {
     ignore_scripts: bool,
     pending: bool,
     check: bool,
+    stale: bool,
     home: Option<PathBuf>,
     registry: Option<String>,
 }
@@ -51,6 +52,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--ignore-scripts" => flags.ignore_scripts = true,
             "--pending" => flags.pending = true,
             "--check" => flags.check = true,
+            "--stale" => flags.stale = true,
             "-h" | "--help" => return Ok((flags, vec!["help".to_string()])),
             "-v" | "--version" => return Ok((flags, vec!["version".to_string()])),
             "--home" | "--registry" | "--store" => {
@@ -643,6 +645,9 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     }
 
     let action = params[0].to_lowercase();
+    if action == "forget" {
+        return forget_approvals(context, flags, &approvals, &entries, params);
+    }
     let argument = if params.len() > 1 {
         params[1].clone()
     } else {
@@ -723,9 +728,85 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             })?;
             println!("Denied: {key}");
         }
-        _ => bail!("unknown action {action}, use \"approve\" or \"deny\""),
+        _ => bail!("unknown action {action}, use \"show\", \"approve\", \"deny\" or \"forget\""),
     }
     Ok(0)
+}
+
+/// Drops entries from the approvals file. Forgetting is housekeeping, not revocation:
+/// nothing unapproved starts running, because the next install files the entry again and
+/// its scripts stay skipped until someone approves them.
+fn forget_approvals(
+    context: &Context,
+    flags: &Flags,
+    approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
+    entries: &[ListedEntry<'_>],
+    params: &[String],
+) -> Result<u8> {
+    let keys = if flags.stale {
+        stale_approvals(context, approvals)?
+    } else {
+        let Some(argument) = params.get(1) else {
+            bail!(
+                "usage: netc approve-builds forget <number|key|path>, or `forget --stale` to \
+                 drop every entry nothing refers to"
+            );
+        };
+        let key = resolve_approval_key(entries, argument)?;
+        if !approvals.contains_key(&key) {
+            bail!("{key} is not an approval entry");
+        }
+        vec![key]
+    };
+    if keys.is_empty() {
+        println!("Nothing to forget.");
+        return Ok(0);
+    }
+
+    let mut forgotten: Vec<String> = Vec::new();
+    crate::config::update_approvals(context, |approvals| {
+        forgotten.extend(
+            keys.iter()
+                .filter(|key| approvals.remove(*key).is_some())
+                .cloned(),
+        );
+        Ok(!forgotten.is_empty())
+    })?;
+    for key in &forgotten {
+        println!("Forgot: {key}");
+    }
+    Ok(0)
+}
+
+/// Entries that decide nothing on this device: a project whose directory is gone (moved or
+/// deleted), or a version no live project pins and the store no longer holds. A global
+/// tool's dependencies are not in `registry.json`, so the store check keeps those.
+fn stale_approvals(
+    context: &Context,
+    approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
+) -> Result<Vec<String>> {
+    let live = crate::config::live_registry_keys(context)?;
+    if live.is_none() {
+        eprintln!(
+            "{} registry.json is unreadable, so only projects that are gone are forgotten",
+            util::yellow("netc: warn:")
+        );
+    }
+    let installed: std::collections::BTreeSet<String> = crate::store::list_installed(context)?
+        .into_iter()
+        .map(|meta| format!("{}@{}", meta.name, meta.version))
+        .collect();
+    Ok(approvals
+        .iter()
+        .filter(|(key, entry)| {
+            if entry.project {
+                return !Path::new(key.as_str()).exists();
+            }
+            let unpinned = live.as_ref().is_some_and(|live| !live.contains(*key));
+            unpinned && !installed.contains(*key)
+        })
+        .map(|(key, _)| key.clone())
+        .collect())
 }
 
 fn command_doctor(context: &Context) -> Result<u8> {
@@ -934,6 +1015,8 @@ MACHINE COMMANDS
   netc store [path|list|prune|verify]
   netc approve-builds [--pending] list and approve/deny lifecycle scripts
   netc approve-builds show <n>    print the scripts an entry would run
+  netc approve-builds forget <n>  drop an entry nothing refers to any more
+  netc approve-builds forget --stale  drop every entry nothing refers to
   netc doctor                     diagnose the store, links and PATH
 
 OPTIONS
@@ -944,6 +1027,7 @@ OPTIONS
       --ignore-scripts  skip preinstall/install/postinstall scripts
       --pending    with approve-builds, list only entries awaiting a decision
       --check      with approve-builds, exit non-zero while anything is pending (CI)
+      --stale      with approve-builds forget, drop every entry nothing refers to
   -f, --force      re-download and re-extract
       --home <dir> override the store location (also NETC_HOME)
       --registry <url>  override the registry (also NETC_REGISTRY)
@@ -980,6 +1064,120 @@ mod tests {
             project,
             scripts: Default::default(),
         }
+    }
+
+    fn forget_context(tag: &str) -> (std::path::PathBuf, Context) {
+        let home = std::env::temp_dir().join(format!("netc-forget-{}-{tag}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let context = Context::load(Some(home.clone()), None, true, false).unwrap();
+        (home, context)
+    }
+
+    fn forget(context: &Context, flags: &Flags, params: &[&str]) -> Result<u8> {
+        let params: Vec<String> = params.iter().map(|part| part.to_string()).collect();
+        command_approve_builds(context, flags, &params)
+    }
+
+    #[test]
+    fn forget_drops_the_entry_the_number_names() {
+        let (home, context) = forget_context("number");
+        crate::config::record_pending_approval(&context, "aaa", "1.0.0", Some("sha512-a")).unwrap();
+        crate::config::record_pending_approval(&context, "bbb", "1.0.0", Some("sha512-b")).unwrap();
+
+        assert_eq!(
+            forget(&context, &Flags::default(), &["forget", "1"]).unwrap(),
+            0
+        );
+        let approvals = crate::config::load_approvals_or_error(&context).unwrap();
+        assert!(!approvals.contains_key("aaa@1.0.0"));
+        assert!(approvals.contains_key("bbb@1.0.0"));
+
+        // A key nobody recorded is named, not silently ignored.
+        let error = forget(&context, &Flags::default(), &["forget", "aaa@1.0.0"])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("is not an approval entry"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn stale_forget_keeps_what_a_live_project_still_pins() {
+        let (home, context) = forget_context("stale");
+        let live_project = home.join("live");
+        let moved_away = home.join("moved-away");
+        std::fs::create_dir_all(&live_project).unwrap();
+
+        let mut approvals = std::collections::BTreeMap::new();
+        approvals.insert("kept@1.0.0".to_string(), approval(false));
+        approvals.insert("unpinned@1.0.0".to_string(), approval(false));
+        approvals.insert(crate::config::project_key(&moved_away), approval(true));
+        crate::config::save_approvals(&context, &approvals).unwrap();
+
+        // Only `kept@1.0.0` is pinned by a project that still exists and still lists it.
+        let root = crate::config::project_key(&live_project);
+        let mut registry = std::collections::BTreeMap::new();
+        registry.insert(
+            "kept@1.0.0".to_string(),
+            crate::config::RegistryEntry {
+                name_version: "kept@1.0.0".to_string(),
+                projects: std::collections::BTreeMap::from([(
+                    root,
+                    crate::config::RegistryProject {
+                        added_at: 1,
+                        dependencies: std::collections::BTreeMap::from([(
+                            "kept".to_string(),
+                            "1.0.0".to_string(),
+                        )]),
+                    },
+                )]),
+            },
+        );
+        crate::config::save_registry(&context, &registry).unwrap();
+
+        let stale = Flags {
+            stale: true,
+            ..Flags::default()
+        };
+        assert_eq!(forget(&context, &stale, &["forget"]).unwrap(), 0);
+
+        let left = crate::config::load_approvals_or_error(&context).unwrap();
+        assert!(
+            left.contains_key("kept@1.0.0"),
+            "a version a live project pins must stay: {left:?}"
+        );
+        assert!(!left.contains_key("unpinned@1.0.0"));
+        assert!(!left.contains_key(&crate::config::project_key(&moved_away)));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn an_unreadable_registry_leaves_package_approvals_alone() {
+        let (home, context) = forget_context("unreadable");
+        let gone = home.join("gone");
+        let mut approvals = std::collections::BTreeMap::new();
+        approvals.insert("pkg@1.0.0".to_string(), approval(false));
+        approvals.insert(crate::config::project_key(&gone), approval(true));
+        crate::config::save_approvals(&context, &approvals).unwrap();
+        std::fs::write(home.join("registry.json"), b"{ not json").unwrap();
+
+        let stale = Flags {
+            stale: true,
+            ..Flags::default()
+        };
+        assert_eq!(forget(&context, &stale, &["forget"]).unwrap(), 0);
+
+        // A registry that cannot be read says nothing about what is pinned, so only the
+        // project that is visibly gone is forgotten.
+        let left = crate::config::load_approvals_or_error(&context).unwrap();
+        assert!(
+            left.contains_key("pkg@1.0.0"),
+            "package approvals must survive without a registry: {left:?}"
+        );
+        assert!(!left.contains_key(&crate::config::project_key(&gone)));
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     #[test]
