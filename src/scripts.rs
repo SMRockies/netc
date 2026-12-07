@@ -43,6 +43,15 @@ pub fn package_scripts(dir: &Path) -> Result<BTreeMap<String, String>> {
 }
 
 /// The package's non-empty install events, in npm's order.
+/// The gated lifecycle scripts keyed by event, as an approval records them: trimmed, empty
+/// bodies dropped, and only the events the gate considers.
+pub fn gated_map(scripts: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    install_events(scripts)
+        .into_iter()
+        .map(|(event, body)| (event.to_string(), body.to_string()))
+        .collect()
+}
+
 pub fn install_events(scripts: &BTreeMap<String, String>) -> Vec<(&'static str, &str)> {
     INSTALL_EVENTS
         .iter()

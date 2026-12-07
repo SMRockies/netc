@@ -494,27 +494,35 @@ fn approval_scripts(
     entry: &crate::config::ApprovalEntry,
 ) -> Result<Vec<(String, String)>> {
     let scripts = if entry.project {
-        let project = manifest::load(Path::new(key))?
-            .ok_or_else(|| anyhow!("{key} has no netc.json any more"))?;
-        project.scripts
+        manifest::load(Path::new(key))?
+            .ok_or_else(|| anyhow!("{key} has no netc.json any more"))?
+            .scripts
     } else {
-        let (name, version) = key
-            .rsplit_once('@')
-            .ok_or_else(|| anyhow!("\"{key}\" is not a name@version entry"))?;
-        let dir = store::package_dir(context, name, version);
-        if !dir.is_dir() {
-            bail!(
-                "{key} is not in the store, so its scripts are unknown; run `netc install` \
-                 to fetch it first"
-            );
-        }
-        scripts::package_scripts(&dir)?
+        store_scripts(context, key)?
     };
-    // The same selection the gate makes, so what is shown is exactly what would run.
+    // The same selection the gate makes, in the order it runs them.
     Ok(scripts::install_events(&scripts)
         .into_iter()
         .map(|(event, body)| (event.to_string(), body.to_string()))
         .collect())
+}
+
+/// The lifecycle scripts a package version in the store declares.
+fn store_scripts(
+    context: &Context,
+    key: &str,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let (name, version) = key
+        .rsplit_once('@')
+        .ok_or_else(|| anyhow!("\"{key}\" is not a name@version entry"))?;
+    let dir = store::package_dir(context, name, version);
+    if !dir.is_dir() {
+        bail!(
+            "{key} is not in the store, so its scripts are unknown; run `netc install` \
+             to fetch it first"
+        );
+    }
+    scripts::package_scripts(&dir)
 }
 
 /// The per-event edits between the scripts a decision recorded and the scripts on disk, as
@@ -685,7 +693,7 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 }
             }
             // What a re-approval would be about: the edit since the recorded decision.
-            if entry.project && !entry.scripts.is_empty() {
+            if !entry.scripts.is_empty() {
                 print_script_changes(&entry.scripts, &scripts);
             }
             return Ok(0);
@@ -713,6 +721,8 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                     if let Some(project) = manifest::load(Path::new(&key))? {
                         entry.scripts = crate::config::project_scripts_snapshot(&project);
                     }
+                } else if let Ok(declared) = store_scripts(context, &key) {
+                    entry.scripts = scripts::gated_map(&declared);
                 }
                 Ok(true)
             })?;
@@ -1087,8 +1097,22 @@ mod tests {
     #[test]
     fn forget_drops_the_entry_the_number_names() {
         let (home, context) = forget_context("number");
-        crate::config::record_pending_approval(&context, "aaa", "1.0.0", Some("sha512-a")).unwrap();
-        crate::config::record_pending_approval(&context, "bbb", "1.0.0", Some("sha512-b")).unwrap();
+        crate::config::record_pending_approval(
+            &context,
+            "aaa",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
+        crate::config::record_pending_approval(
+            &context,
+            "bbb",
+            "1.0.0",
+            Some("sha512-b"),
+            &Default::default(),
+        )
+        .unwrap();
 
         assert_eq!(
             forget(&context, &Flags::default(), &["forget", "1"]).unwrap(),
@@ -1161,7 +1185,14 @@ mod tests {
     #[test]
     fn forget_stale_rejects_an_entry_argument() {
         let (home, context) = forget_context("stale-argument");
-        crate::config::record_pending_approval(&context, "pkg", "1.0.0", Some("sha512-a")).unwrap();
+        crate::config::record_pending_approval(
+            &context,
+            "pkg",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         let stale = Flags {
             stale: true,
             ..Flags::default()
@@ -1267,7 +1298,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&home);
         let context = Context::load(Some(home.clone()), None, true, false).unwrap();
         // A registry that publishes no integrity leaves the entry with nothing to pin.
-        crate::config::record_pending_approval(&context, "loose", "1.0.0", None).unwrap();
+        crate::config::record_pending_approval(
+            &context,
+            "loose",
+            "1.0.0",
+            None,
+            &Default::default(),
+        )
+        .unwrap();
 
         let error = command_approve_builds(
             &context,
@@ -1301,8 +1339,14 @@ mod tests {
         // Nothing recorded: nothing for CI to complain about.
         assert_eq!(command_approve_builds(&context, &check, &[]).unwrap(), 0);
 
-        crate::config::record_pending_approval(&context, "core-js", "3.51.0", Some("sha512-a"))
-            .unwrap();
+        crate::config::record_pending_approval(
+            &context,
+            "core-js",
+            "3.51.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         // A skipped script is invisible to a build's exit status, so the check supplies one.
         assert_eq!(command_approve_builds(&context, &check, &[]).unwrap(), 1);
 

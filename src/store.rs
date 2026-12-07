@@ -194,6 +194,7 @@ pub fn ensure_package(
                     name,
                     version,
                     meta.integrity.as_deref(),
+                    &scripts::gated_map(&meta.scripts),
                 ) {
                     note_unrecorded_approval(&error);
                 }
@@ -402,9 +403,13 @@ fn install_package(
     } else if has_scripts && !context.ignore_scripts {
         // This package wants to run code on install. File it for `netc approve-builds`
         // and keep the store entry script-free until a decision is recorded.
-        if let Err(error) =
-            crate::config::record_pending_approval(context, name, version, integrity.as_deref())
-        {
+        if let Err(error) = crate::config::record_pending_approval(
+            context,
+            name,
+            version,
+            integrity.as_deref(),
+            &scripts::gated_map(&package_scripts),
+        ) {
             note_unrecorded_approval(&error);
         }
         note_skipped_scripts(name, version);

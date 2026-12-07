@@ -164,7 +164,10 @@ fingerprint for a project entry, or `none recorded` when an approval was not pin
 bytes), so the detail view carries both halves of the decision. When a project entry's scripts
 changed since its decision was recorded, `show` also prints the edit — the lines that
 differ, `-` before and `+` after — so re-approving after a `git pull` is about the change
-rather than the whole body. `approve`, `deny` and `show`
+rather than the whole body. A package upgrade reads the same way: the new version's pending
+entry is recorded against the last decision about that package, so `show` names the
+`preinstall` the new release added instead of starting from a blank slate. `approve`, `deny`
+and `show`
 take a list number, an entry key, or a project path; the path is canonicalised before
 lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
 

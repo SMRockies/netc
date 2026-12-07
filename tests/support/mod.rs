@@ -12,9 +12,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// The one package the fake registry serves. Its `install` script is what `show` should
-/// print; its `postinstall` is the marker the gate tests look for and must never see run.
-const PACKAGE_JSON: &str = r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"install":"node build.js","postinstall":"echo SHOULD-NOT-RUN"}}"#;
+/// The package the fake registry serves. Its `install` script is what `show` should print;
+/// its `postinstall` is the marker the gate tests look for and must never see run.
+const PACKAGE_JSON_V1: &str = r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"install":"node build.js","postinstall":"echo SHOULD-NOT-RUN"}}"#;
+
+/// The next release, which adds a `preinstall`: the change an upgrade diff should name.
+const PACKAGE_JSON_V2: &str = r#"{"name":"demo","version":"2.0.0","main":"index.js","scripts":{"preinstall":"node check.js","install":"node build.js","postinstall":"echo SHOULD-NOT-RUN"}}"#;
 
 /// A fresh directory per test, under the system temp folder.
 pub fn temp_root(tag: &str) -> PathBuf {
@@ -25,11 +28,11 @@ pub fn temp_root(tag: &str) -> PathBuf {
 }
 
 /// A gzipped tarball laid out the way npm publishes one: everything under `package/`.
-fn demo_tarball() -> Vec<u8> {
+fn tarball(package_json: &str) -> Vec<u8> {
     let encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
     let mut builder = tar::Builder::new(encoder);
     for (path, body) in [
-        ("package/package.json", PACKAGE_JSON),
+        ("package/package.json", package_json),
         ("package/index.js", "module.exports = 1;\n"),
     ] {
         let mut header = tar::Header::new_gnu();
@@ -54,32 +57,72 @@ fn integrity_for(tarball: &[u8]) -> String {
     )
 }
 
-fn packument(base: &str, integrity: &str) -> String {
+/// A packument listing every served version, with the last one as `latest`.
+fn packument(base: &str, versions: &[(String, String)]) -> String {
+    let entries: Vec<String> = versions
+        .iter()
+        .map(|(version, integrity)| {
+            format!(
+                r#""{version}":{{"name":"demo","version":"{version}","dist":{{"tarball":"{base}/demo/-/demo-{version}.tgz","integrity":"{integrity}"}}}}"#
+            )
+        })
+        .collect();
+    let latest = &versions.last().expect("a served version").0;
     format!(
-        r#"{{"dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"name":"demo","version":"1.0.0","dist":{{"tarball":"{base}/demo/-/demo-1.0.0.tgz","integrity":"{integrity}"}}}}}}}}"#
+        r#"{{"dist-tags":{{"latest":"{latest}"}},"versions":{{{}}}}}"#,
+        entries.join(",")
     )
 }
 
-/// Serves `demo@1.0.0` on a loopback port for the lifetime of the value.
+/// One package served by the fake registry.
+struct Served {
+    version: String,
+    tarball: Vec<u8>,
+    integrity: String,
+}
+
+/// Serves `demo@1.0.0` on a loopback port for the lifetime of the value. `start_with_upgrade`
+/// also serves `2.0.0`, which adds a `preinstall`.
 pub struct FakeRegistry {
     pub base: String,
-    /// The integrity the packument publishes for the tarball.
+    /// The integrity the packument publishes for the newest version.
     pub integrity: String,
     stop: Arc<AtomicBool>,
 }
 
 impl FakeRegistry {
     pub fn start() -> Self {
+        Self::serve(vec![("1.0.0", PACKAGE_JSON_V1)])
+    }
+
+    /// The same package at two versions, for tests about what an upgrade changes.
+    pub fn start_with_upgrade() -> Self {
+        Self::serve(vec![("1.0.0", PACKAGE_JSON_V1), ("2.0.0", PACKAGE_JSON_V2)])
+    }
+
+    fn serve(fixtures: Vec<(&str, &str)>) -> Self {
+        let served: Vec<Served> = fixtures
+            .into_iter()
+            .map(|(version, package_json)| {
+                let tarball = tarball(package_json);
+                Served {
+                    version: version.to_string(),
+                    integrity: integrity_for(&tarball),
+                    tarball,
+                }
+            })
+            .collect();
+        let integrity = served
+            .last()
+            .map(|entry| entry.integrity.clone())
+            .unwrap_or_default();
         let listener = TcpListener::bind("127.0.0.1:0").expect("binding a loopback port");
         let base = format!("http://{}", listener.local_addr().expect("local address"));
         listener
             .set_nonblocking(true)
             .expect("making the listener non-blocking");
-        let tarball = demo_tarball();
-        let integrity = integrity_for(&tarball);
         let stop = Arc::new(AtomicBool::new(false));
         let server_base = base.clone();
-        let server_integrity = integrity.clone();
         let server_stop = Arc::clone(&stop);
         std::thread::spawn(move || {
             while !server_stop.load(Ordering::Relaxed) {
@@ -91,13 +134,21 @@ impl FakeRegistry {
                 let mut request = String::new();
                 let _ = reader.read_line(&mut request);
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-                let (body, content_type) = if path.ends_with(".tgz") {
-                    (tarball.clone(), "application/octet-stream")
-                } else {
-                    (
-                        packument(&server_base, &server_integrity).into_bytes(),
-                        "application/json",
-                    )
+                let (body, content_type) = match served
+                    .iter()
+                    .find(|entry| path.ends_with(&format!("demo-{}.tgz", entry.version)))
+                {
+                    Some(entry) => (entry.tarball.clone(), "application/octet-stream"),
+                    None => {
+                        let versions: Vec<(String, String)> = served
+                            .iter()
+                            .map(|entry| (entry.version.clone(), entry.integrity.clone()))
+                            .collect();
+                        (
+                            packument(&server_base, &versions).into_bytes(),
+                            "application/json",
+                        )
+                    }
                 };
                 let head = format!(
                     "HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",

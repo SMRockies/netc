@@ -285,9 +285,15 @@ pub fn record_pending_approval(
     name: &str,
     version: &str,
     integrity: Option<&str>,
+    scripts: &BTreeMap<String, String>,
 ) -> Result<()> {
     let key = approval_key(name, version);
     update_approvals(context, |approvals| {
+        // The last decision about this package is what an upgrade is measured against, so
+        // `show` prints what the new version adds rather than showing nothing. With no
+        // earlier decision the current scripts become the baseline.
+        let baseline =
+            last_decided_scripts(approvals, name, &key).unwrap_or_else(|| scripts.clone());
         match approvals.get_mut(&key) {
             Some(entry) => match integrity {
                 // A different tarball for the same version: the earlier decision was about
@@ -296,6 +302,7 @@ pub fn record_pending_approval(
                     entry.integrity = value.to_string();
                     entry.status = ApprovalStatus::Pending;
                     entry.approved_at = 0;
+                    entry.scripts = baseline;
                 }
                 Some(value) => entry.integrity = value.to_string(),
                 None => {}
@@ -308,7 +315,7 @@ pub fn record_pending_approval(
                         status: ApprovalStatus::Pending,
                         approved_at: 0,
                         project: false,
-                        scripts: BTreeMap::new(),
+                        scripts: baseline,
                     },
                 );
             }
@@ -317,14 +324,33 @@ pub fn record_pending_approval(
     })
 }
 
-/// The lifecycle events a project runs from its own `netc.json`.
-const PROJECT_EVENTS: [&str; 3] = ["preinstall", "install", "postinstall"];
+/// The gated scripts the most recent decision about this package covered, if an entry for
+/// another version recorded them. Denied decisions count: they are a decision the person
+/// made about this package's code, and the next version should be diffed against them.
+fn last_decided_scripts(
+    approvals: &BTreeMap<String, ApprovalEntry>,
+    name: &str,
+    key: &str,
+) -> Option<BTreeMap<String, String>> {
+    let prefix = format!("{name}@");
+    approvals
+        .iter()
+        .filter(|(other, entry)| {
+            *other != key
+                && !entry.project
+                && other.starts_with(&prefix)
+                && entry.status != ApprovalStatus::Pending
+                && !entry.scripts.is_empty()
+        })
+        .max_by_key(|(_, entry)| entry.approved_at)
+        .map(|(_, entry)| entry.scripts.clone())
+}
 
 /// Fingerprint of the scripts a project approval covers, so an approval granted for one
 /// script body does not carry over to an edited one.
 pub fn project_scripts_hash(project: &Manifest) -> String {
     let mut hasher = Sha256::new();
-    for event in PROJECT_EVENTS {
+    for event in crate::scripts::INSTALL_EVENTS {
         let body = project.scripts.get(event).map(String::as_str).unwrap_or("");
         hasher.update(event.as_bytes());
         hasher.update([0u8]);
@@ -337,13 +363,7 @@ pub fn project_scripts_hash(project: &Manifest) -> String {
 /// The gated scripts of a project as recorded with its decision: the same events and the
 /// same trimming the gate uses, so a later edit can be shown as a change against them.
 pub fn project_scripts_snapshot(project: &Manifest) -> BTreeMap<String, String> {
-    PROJECT_EVENTS
-        .iter()
-        .filter_map(|event| {
-            let body = project.scripts.get(*event)?.trim();
-            (!body.is_empty()).then(|| (event.to_string(), body.to_string()))
-        })
-        .collect()
+    crate::scripts::gated_map(&project.scripts)
 }
 
 /// Whether a project may run `preinstall`/`install`/`postinstall` from its own
@@ -649,7 +669,14 @@ mod tests {
 
         // Filing a pending entry would mean rewriting the file from a map that parsed as
         // empty, so it reports instead and leaves the decisions there to be recovered.
-        assert!(record_pending_approval(&context, "core-js", "3.51.0", Some("sha512-x")).is_err());
+        assert!(record_pending_approval(
+            &context,
+            "core-js",
+            "3.51.0",
+            Some("sha512-x"),
+            &Default::default()
+        )
+        .is_err());
         let dir = project("broken-approvals");
         assert!(
             record_pending_project(&context, &dir, &project_manifest("npm run build")).is_err()
@@ -689,7 +716,14 @@ mod tests {
                 std::thread::spawn(move || {
                     let context = Context::load(Some(home), None, true, false).unwrap();
                     let name = format!("pkg{index}");
-                    record_pending_approval(&context, &name, "1.0.0", Some("sha512-x")).unwrap();
+                    record_pending_approval(
+                        &context,
+                        &name,
+                        "1.0.0",
+                        Some("sha512-x"),
+                        &Default::default(),
+                    )
+                    .unwrap();
                 })
             })
             .collect();
@@ -718,6 +752,32 @@ mod tests {
     }
 
     #[test]
+    fn a_new_version_inherits_the_last_decision_as_its_baseline() {
+        let context = test_context("upgrade-baseline");
+        let mut v1 = BTreeMap::new();
+        v1.insert("postinstall".to_string(), "echo v1".to_string());
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &v1).unwrap();
+        decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
+
+        let mut v2 = BTreeMap::new();
+        v2.insert("postinstall".to_string(), "echo v2".to_string());
+        v2.insert("preinstall".to_string(), "echo new".to_string());
+        record_pending_approval(&context, "demo", "2.0.0", Some("sha512-b"), &v2).unwrap();
+
+        // The upgrade is recorded against the version that was decided, so `show` can print
+        // what the new release adds rather than showing nothing.
+        let approvals = load_approvals(&context);
+        assert_eq!(approvals["demo@2.0.0"].scripts["postinstall"], "echo v1");
+        assert!(!approvals["demo@2.0.0"].scripts.contains_key("preinstall"));
+
+        // With no earlier decision there is nothing to measure against, so the entry starts
+        // from its own scripts.
+        record_pending_approval(&context, "fresh", "1.0.0", Some("sha512-c"), &v2).unwrap();
+        let approvals = load_approvals(&context);
+        assert_eq!(approvals["fresh@1.0.0"].scripts.len(), 2);
+    }
+
+    #[test]
     fn approvals_are_pending_until_approved_and_pinned_to_integrity() {
         let context = test_context("approval");
         assert!(!scripts_approved(
@@ -727,7 +787,14 @@ mod tests {
             Some("sha512-a")
         ));
 
-        record_pending_approval(&context, "left-pad", "1.0.0", Some("sha512-a")).unwrap();
+        record_pending_approval(
+            &context,
+            "left-pad",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         let entry = load_approvals(&context).remove("left-pad@1.0.0").unwrap();
         assert_eq!(entry.status, ApprovalStatus::Pending);
         assert_eq!(entry.integrity, "sha512-a");
@@ -766,7 +833,14 @@ mod tests {
     #[test]
     fn a_denied_build_stays_off_and_keeps_its_decision() {
         let context = test_context("denied");
-        record_pending_approval(&context, "sharp", "0.33.0", Some("sha512-a")).unwrap();
+        record_pending_approval(
+            &context,
+            "sharp",
+            "0.33.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         decide(&context, "sharp@0.33.0", ApprovalStatus::Denied);
         assert!(!scripts_approved(
             &context,
@@ -775,7 +849,14 @@ mod tests {
             Some("sha512-a")
         ));
 
-        record_pending_approval(&context, "sharp", "0.33.0", Some("sha512-a")).unwrap();
+        record_pending_approval(
+            &context,
+            "sharp",
+            "0.33.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         assert_eq!(
             load_approvals(&context).get("sharp@0.33.0").unwrap().status,
             ApprovalStatus::Denied
@@ -787,11 +868,25 @@ mod tests {
     #[test]
     fn a_re_published_tarball_goes_back_to_pending() {
         let context = test_context("republish");
-        record_pending_approval(&context, "pkg", "1.0.0", Some("sha512-a")).unwrap();
+        record_pending_approval(
+            &context,
+            "pkg",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         decide(&context, "pkg@1.0.0", ApprovalStatus::Approved);
         assert!(scripts_approved(&context, "pkg", "1.0.0", Some("sha512-a")));
 
-        record_pending_approval(&context, "pkg", "1.0.0", Some("sha512-b")).unwrap();
+        record_pending_approval(
+            &context,
+            "pkg",
+            "1.0.0",
+            Some("sha512-b"),
+            &Default::default(),
+        )
+        .unwrap();
         let entry = load_approvals(&context).remove("pkg@1.0.0").unwrap();
         assert_eq!(entry.status, ApprovalStatus::Pending);
         assert_eq!(entry.integrity, "sha512-b");
@@ -909,7 +1004,14 @@ mod tests {
         assert!(load_approvals(&context)[&project_key(&first)].project);
 
         // A package approval is never flagged as a project entry.
-        record_pending_approval(&context, "left-pad", "1.0.0", Some("sha512-a")).unwrap();
+        record_pending_approval(
+            &context,
+            "left-pad",
+            "1.0.0",
+            Some("sha512-a"),
+            &Default::default(),
+        )
+        .unwrap();
         assert!(!load_approvals(&context)["left-pad@1.0.0"].project);
 
         // Approving the first checkout leaves the second locked.
