@@ -25,7 +25,7 @@ jobs:
       - name: Install Rust
         shell: bash
         run: |
-          rustup install --profile minimal --component rustfmt --component clippy
+          rustup install --profile minimal
           rustup show active-toolchain
 
       - uses: Swatinem/rust-cache@v2
@@ -38,3 +38,14 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+      # A throwaway home keeps the gate clear of any real store: nothing is read from one,
+      # and nothing it records outlives the job. `install` is what files an approval at all,
+      # so it runs first; `--check` then exits non-zero while anything sits pending.
+      - name: Pending approvals
+        shell: bash
+        run: |
+          export NETC_HOME="$(mktemp -d)"
+          trap 'rm -rf "$NETC_HOME"' EXIT
+          cargo run --quiet -- install
+          cargo run --quiet -- approve-builds --check
