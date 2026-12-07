@@ -142,6 +142,16 @@ netc approve-builds deny 2                 # deny (or revoke) the entry numbered
 netc approve-builds --pending              # hide entries that were already decided
 ```
 
+```console
+$ netc approve-builds
+  [1] approved 2026-12-07 \\?\C:\work\app (project scripts)
+  [2] pending             core-js@3.51.0 (integrity: sha512-7bDKx…)
+  [3] denied              left-pad@1.0.0 (integrity: sha512-9aQ2…)
+```
+
+Approved rows carry the date the decision was recorded (UTC), so the listing doubles as a
+small audit trail of what was trusted, and when.
+
 Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
 as decisions change and only the status word moves. That is what makes an approval
 revocable: `deny` on an approved package keeps its scripts off at the next fresh install,

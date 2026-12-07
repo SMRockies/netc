@@ -442,6 +442,12 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
         crate::config::ApprovalStatus::Approved => "approved",
         crate::config::ApprovalStatus::Denied => "denied",
     };
+    // Only an approved entry has a recorded decision time worth showing.
+    let decided = if entry.status == crate::config::ApprovalStatus::Approved {
+        util::date_from_unix(entry.approved_at)
+    } else {
+        String::new()
+    };
     // The row shape is the same for every entry; only the trailing detail differs.
     let detail = if entry.project {
         // Keyed by the project path: these are the project's own netc.json scripts,
@@ -452,7 +458,7 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
     } else {
         format!(" (integrity: {})", entry.integrity)
     };
-    println!("  [{number}] {status:<9}{key}{detail}");
+    println!("  [{number}] {status:<9}{decided:<11}{key}{detail}");
 }
 
 /// Resolves the `approve`/`deny` argument: a number printed by the listing picks that

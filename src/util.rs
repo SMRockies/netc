@@ -142,6 +142,25 @@ pub fn now_secs_i64() -> i64 {
     secs
 }
 
+/// A UTC calendar date (`YYYY-MM-DD`) for epoch seconds: the listing shows when a build
+/// was approved, and a date crate would be a heavy dependency for one column.
+pub fn date_from_unix(secs: i64) -> String {
+    // Civil-from-days, after Howard Hinnant's algorithm: the epoch is shifted so leap days
+    // fall at the end of the year and the month arithmetic needs no table.
+    let days = secs.div_euclid(86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z - era * 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let mp = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
 /// Prepends `entries` to the process `PATH`.
 pub fn prepend_path(entries: &[PathBuf]) -> std::ffi::OsString {
     let mut paths = entries.to_vec();
@@ -310,6 +329,14 @@ pub fn dir_size(path: &Path) -> u64 {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn dates_render_as_utc_calendar_days() {
+        assert_eq!(date_from_unix(0), "1970-01-01");
+        // A leap day, so the shifted year in the algorithm is exercised.
+        assert_eq!(date_from_unix(951_782_400), "2000-02-29");
+        assert_eq!(date_from_unix(1_700_000_000), "2023-11-14");
+    }
 
     #[test]
     fn relative_path_walks_up_common_root() {
