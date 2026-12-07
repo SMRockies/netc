@@ -408,33 +408,35 @@ fn command_store(context: &Context, params: &[String]) -> Result<u8> {
 /// One listed approval entry: its key and the recorded decision.
 type ListedEntry<'a> = (&'a String, &'a crate::config::ApprovalEntry);
 
-/// The entries a decision can still change, in listing order: undecided first, then
-/// denied, so a denied build can be approved again by number. Approved entries are left
-/// out because they need no further decision.
-fn split_decisions(
+/// Every recorded decision, in keyed order. A key never moves between runs, so a number
+/// keeps naming the same entry as decisions change — only its status word does. That is
+/// what lets an approved build be revoked by number instead of by pasting its key.
+fn listed_entries(
     approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>,
-) -> (Vec<ListedEntry<'_>>, Vec<ListedEntry<'_>>) {
-    let mut pending = Vec::new();
-    let mut denied = Vec::new();
-    for (key, entry) in approvals {
-        match entry.status {
-            crate::config::ApprovalStatus::Pending => pending.push((key, entry)),
-            crate::config::ApprovalStatus::Denied => denied.push((key, entry)),
-            crate::config::ApprovalStatus::Approved => {}
-        }
-    }
-    (pending, denied)
+) -> Vec<ListedEntry<'_>> {
+    approvals.iter().collect()
 }
 
 fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalEntry) {
+    let status = match entry.status {
+        crate::config::ApprovalStatus::Pending => "pending",
+        crate::config::ApprovalStatus::Approved => "approved",
+        crate::config::ApprovalStatus::Denied => "denied",
+    };
     if entry.project {
         // Keyed by the project path: these are the project's own netc.json scripts,
         // not a package tarball.
-        println!("  [{number}] {key} {}", util::dim("(project scripts)"));
+        println!(
+            "  [{number}] {status:<9}{key} {}",
+            util::dim("(project scripts)")
+        );
     } else if entry.integrity.is_empty() {
-        println!("  [{number}] {key}");
+        println!("  [{number}] {status:<9}{key}");
     } else {
-        println!("  [{number}] {key} (integrity: {})", entry.integrity);
+        println!(
+            "  [{number}] {status:<9}{key} (integrity: {})",
+            entry.integrity
+        );
     }
 }
 
@@ -455,25 +457,15 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
 
 fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
     let mut approvals = crate::config::load_approvals(context);
-    let (pending, denied) = split_decisions(&approvals);
-    let decidable: Vec<ListedEntry<'_>> = pending.iter().chain(denied.iter()).cloned().collect();
+    let entries = listed_entries(&approvals);
 
     if params.is_empty() {
-        if decidable.is_empty() {
-            println!("No pending approvals.");
+        if entries.is_empty() {
+            println!("No builds recorded.");
             return Ok(0);
         }
-        if !pending.is_empty() {
-            println!("Pending approvals:");
-            for (index, (key, entry)) in pending.iter().enumerate() {
-                print_decision_row(index + 1, key, entry);
-            }
-        }
-        if !denied.is_empty() {
-            println!("Denied builds (pass the number to approve again):");
-            for (index, (key, entry)) in denied.iter().enumerate() {
-                print_decision_row(pending.len() + index + 1, key, entry);
-            }
+        for (index, (key, entry)) in entries.iter().enumerate() {
+            print_decision_row(index + 1, key, entry);
         }
         return Ok(0);
     }
@@ -484,12 +476,12 @@ fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
     } else {
         params[0].clone()
     };
-    let key = resolve_approval_key(&decidable, &argument)?;
+    let key = resolve_approval_key(&entries, &argument)?;
 
     match action.as_str() {
         "approve" => {
             let Some(entry) = approvals.get_mut(&key) else {
-                bail!("{key} is not a pending approval entry");
+                bail!("{key} is not an approval entry");
             };
             entry.status = crate::config::ApprovalStatus::Approved;
             entry.approved_at = util::now_secs_i64();
@@ -498,7 +490,7 @@ fn command_approve_builds(context: &Context, params: &[String]) -> Result<u8> {
         }
         "deny" => {
             let Some(entry) = approvals.get_mut(&key) else {
-                bail!("{key} is not a pending approval entry");
+                bail!("{key} is not an approval entry");
             };
             entry.status = crate::config::ApprovalStatus::Denied;
             crate::config::save_approvals(context, &approvals)?;
@@ -787,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn denied_entries_are_reachable_by_number() {
+    fn every_recorded_decision_is_reachable_by_number() {
         let mut approvals = std::collections::BTreeMap::new();
         approvals.insert("core-js@3.51.0".to_string(), approval(false));
         let mut denied_project = approval(true);
@@ -797,20 +789,40 @@ mod tests {
         already_approved.status = crate::config::ApprovalStatus::Approved;
         approvals.insert("left-pad@1.0.0".to_string(), already_approved);
 
-        let (pending, denied) = split_decisions(&approvals);
-        assert_eq!(pending.len(), 1);
-        assert_eq!(denied.len(), 1, "approved entries are not listed again");
-
-        // Numbers follow the listing: undecided first, then denied.
-        let decidable: Vec<ListedEntry<'_>> =
-            pending.iter().chain(denied.iter()).cloned().collect();
+        // Keyed order: the path sorts before the package names.
+        let listed = listed_entries(&approvals);
         assert_eq!(
-            resolve_approval_key(&decidable, "1").unwrap(),
-            "core-js@3.51.0"
-        );
-        assert_eq!(
-            resolve_approval_key(&decidable, "2").unwrap(),
+            resolve_approval_key(&listed, "1").unwrap(),
             "\\\\?\\C:\\work\\app"
         );
+        assert_eq!(
+            resolve_approval_key(&listed, "2").unwrap(),
+            "core-js@3.51.0"
+        );
+        // An approved build is listed too, so it can be revoked by number.
+        assert_eq!(
+            resolve_approval_key(&listed, "3").unwrap(),
+            "left-pad@1.0.0"
+        );
+    }
+
+    #[test]
+    fn a_decision_does_not_renumber_the_list() {
+        let mut approvals = std::collections::BTreeMap::new();
+        for key in ["aaa@1.0.0", "bbb@1.0.0", "ccc@1.0.0"] {
+            approvals.insert(key.to_string(), approval(false));
+        }
+        let numbers =
+            |approvals: &std::collections::BTreeMap<String, crate::config::ApprovalEntry>| {
+                let listed = listed_entries(approvals);
+                (1..=listed.len())
+                    .map(|number| resolve_approval_key(&listed, &number.to_string()).unwrap())
+                    .collect::<Vec<String>>()
+            };
+        let before = numbers(&approvals);
+
+        // Deciding an entry changes its status word, not its position.
+        approvals.get_mut("bbb@1.0.0").unwrap().status = crate::config::ApprovalStatus::Denied;
+        assert_eq!(numbers(&approvals), before);
     }
 }

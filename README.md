@@ -118,7 +118,7 @@ netc never runs them for a version you have not approved:
 * a package that ships lifecycle scripts is extracted and linked as usual, and its
   `name@version` is filed as `pending` in `approved.json`, pinned to the tarball's
   `integrity`;
-* `netc approve-builds` lists what is waiting;
+* `netc approve-builds` lists every recorded decision with its status;
 * once approved, the next `netc install` or `netc add` runs the scripts inside the store
   entry and marks it `scripts_run`, so they run once per version and every project
   shares the result;
@@ -135,11 +135,16 @@ skipped is completed later instead of being downloaded again.
 ## Approving builds
 
 ```console
-netc approve-builds                        # list entries awaiting a decision
-netc approve-builds approve 1              # mark the first listed entry approved
+netc approve-builds                        # list every recorded decision and its status
+netc approve-builds approve 1              # approve the entry numbered 1
 netc approve-builds approve express@5.1.0  # or name the entry directly
-netc approve-builds deny 2                 # mark the second listed entry denied
+netc approve-builds deny 2                 # deny (or revoke) the entry numbered 2
 ```
+
+Numbers follow the key order in `approved.json`, so a number keeps naming the same entry
+as decisions change and only the status word moves. That is what makes an approval
+revocable: `deny` on an approved package keeps its scripts off at the next fresh install,
+though a build that already ran inside the store entry stays built.
 
 Decisions live in `approved.json` in the netc home and are per device, so a build you
 approve once is trusted by every project that installs it. A project's own scripts are
