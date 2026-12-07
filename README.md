@@ -191,8 +191,10 @@ though a build that already ran inside the store entry stays built. An entry wit
 integrity cannot be approved at all: without a pin the decision would cover whatever tarball
 that version serves next, so `approve` refuses it and says to reinstall or deny it instead.
 The pin is checked against the store copy too, not only against the install record: before
-scripts run, the scripts read from the extracted package must match the decision, so an entry
-edited after it was approved goes back to pending and its scripts are skipped.
+scripts run, the extracted package must match the decision — its lifecycle scripts and a
+digest of every file in it — so an entry edited after it was approved goes back to pending
+and its scripts are skipped. The tree is only hashed for packages that would run something;
+the links to other store entries and netc's own install record are not part of it.
 
 `--pending` hides the entries that were already decided, so the listing stays short on a
 long-lived device. Numbers remain positions in the full list, so a number read from

@@ -723,6 +723,13 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                     }
                 } else if let Ok(declared) = store_scripts(context, &key) {
                     entry.scripts = scripts::gated_map(&declared);
+                    // The approval covers the tree as it is now, so verification compares
+                    // against what was actually approved. If it cannot be read, the old
+                    // digest stays, and the gate keeps refusing the entry rather than
+                    // accepting a tree nobody looked at.
+                    if let Some(tree) = crate::store::tree_for(context, &key) {
+                        entry.tree = tree;
+                    }
                 }
                 Ok(true)
             })?;
@@ -1079,6 +1086,7 @@ mod tests {
             approved_at: 0,
             project,
             scripts: Default::default(),
+            tree: String::new(),
         }
     }
 

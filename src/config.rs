@@ -256,6 +256,27 @@ pub fn approval_key(name: &str, version: &str) -> String {
     format!("{name}@{version}")
 }
 
+/// What a store entry held when its decision was recorded: the scripts that would run and a
+/// digest of the whole extracted tree. Both are checked before anything runs, so a copy
+/// edited after approval is not covered by it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PackageSnapshot {
+    /// The gated lifecycle scripts, already reduced to the events that run.
+    pub scripts: BTreeMap<String, String>,
+    /// A digest of every file under the entry. Empty for packages whose scripts never run.
+    pub tree: String,
+}
+
+impl PackageSnapshot {
+    /// A snapshot pinned on scripts alone: what an entry recorded before trees were hashed.
+    pub fn scripts_only(scripts: BTreeMap<String, String>) -> Self {
+        Self {
+            scripts,
+            tree: String::new(),
+        }
+    }
+}
+
 /// Whether this package version may run its lifecycle scripts. The approval is pinned to
 /// the tarball's integrity, so re-publishing the same version loses it.
 pub fn scripts_approved(
@@ -263,7 +284,7 @@ pub fn scripts_approved(
     name: &str,
     version: &str,
     integrity: Option<&str>,
-    scripts: &BTreeMap<String, String>,
+    snapshot: &PackageSnapshot,
 ) -> bool {
     let approvals = load_approvals(context);
     let Some(entry) = approvals.get(&approval_key(name, version)) else {
@@ -272,10 +293,13 @@ pub fn scripts_approved(
     if entry.status != ApprovalStatus::Approved {
         return false;
     }
-    // The decision covers the tarball and the scripts recorded with it. A store copy that
-    // was edited after that is not what was approved, even if the tarball's integrity still
-    // matches what the marker claims.
-    if !entry.scripts.is_empty() && entry.scripts != crate::scripts::gated_map(scripts) {
+    // The decision covers the tarball and the copy it was recorded from. A store entry edited
+    // after that is not what was approved, even if the tarball's integrity still matches what
+    // the marker claims: the scripts that would run and the rest of the tree are both checked.
+    if !entry.scripts.is_empty() && entry.scripts != snapshot.scripts {
+        return false;
+    }
+    if !entry.tree.is_empty() && entry.tree != snapshot.tree {
         return false;
     }
     match integrity {
@@ -292,8 +316,9 @@ pub fn record_pending_approval(
     name: &str,
     version: &str,
     integrity: Option<&str>,
-    scripts: &BTreeMap<String, String>,
+    snapshot: &PackageSnapshot,
 ) -> Result<()> {
+    let scripts = &snapshot.scripts;
     let key = approval_key(name, version);
     update_approvals(context, |approvals| {
         // The last decision about this package is what an upgrade is measured against, so
@@ -319,12 +344,20 @@ pub fn record_pending_approval(
                 }
                 Some(value) => {
                     entry.integrity = value.to_string();
-                    let current = crate::scripts::gated_map(scripts);
+                    // Entries recorded before scripts or trees were hashed adopt them here,
+                    // rather than going pending for a change nobody made.
+                    let mut changed = false;
                     if entry.scripts.is_empty() {
-                        // Filed before scripts were recorded: adopt them, so the next run
-                        // has something to verify against.
-                        entry.scripts = current;
-                    } else if entry.scripts != current {
+                        entry.scripts = snapshot.scripts.clone();
+                    } else if entry.scripts != snapshot.scripts {
+                        changed = true;
+                    }
+                    if entry.tree.is_empty() {
+                        entry.tree = snapshot.tree.clone();
+                    } else if entry.tree != snapshot.tree {
+                        changed = true;
+                    }
+                    if changed {
                         // Same tarball, different code: the decision no longer describes
                         // what would run, so it is filed again rather than kept.
                         entry.status = ApprovalStatus::Pending;
@@ -342,6 +375,7 @@ pub fn record_pending_approval(
                         approved_at: 0,
                         project: false,
                         scripts: baseline,
+                        tree: snapshot.tree.clone(),
                     },
                 );
             }
@@ -439,6 +473,7 @@ pub fn record_pending_project(
                         approved_at: 0,
                         project: true,
                         scripts: project_scripts_snapshot(project),
+                        tree: String::new(),
                     },
                 );
                 Ok(true)
@@ -782,13 +817,27 @@ mod tests {
         let context = test_context("upgrade-baseline");
         let mut v1 = BTreeMap::new();
         v1.insert("postinstall".to_string(), "echo v1".to_string());
-        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &v1).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(v1.clone()),
+        )
+        .unwrap();
         decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
 
         let mut v2 = BTreeMap::new();
         v2.insert("postinstall".to_string(), "echo v2".to_string());
         v2.insert("preinstall".to_string(), "echo new".to_string());
-        record_pending_approval(&context, "demo", "2.0.0", Some("sha512-b"), &v2).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "2.0.0",
+            Some("sha512-b"),
+            &PackageSnapshot::scripts_only(v2.clone()),
+        )
+        .unwrap();
 
         // The upgrade is recorded against the version that was decided, so `show` can print
         // what the new release adds rather than showing nothing.
@@ -798,7 +847,14 @@ mod tests {
 
         // With no earlier decision there is nothing to measure against, so the entry starts
         // from its own scripts.
-        record_pending_approval(&context, "fresh", "1.0.0", Some("sha512-c"), &v2).unwrap();
+        record_pending_approval(
+            &context,
+            "fresh",
+            "1.0.0",
+            Some("sha512-c"),
+            &PackageSnapshot::scripts_only(v2.clone()),
+        )
+        .unwrap();
         let approvals = load_approvals(&context);
         assert_eq!(approvals["fresh@1.0.0"].scripts.len(), 2);
     }
@@ -808,13 +864,27 @@ mod tests {
         let context = test_context("refile-scripts");
         let mut approved = BTreeMap::new();
         approved.insert("postinstall".to_string(), "echo one".to_string());
-        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-old"), &approved).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-old"),
+            &PackageSnapshot::scripts_only(approved.clone()),
+        )
+        .unwrap();
         decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
 
         // The registry now serves different bytes for the same version.
         let mut replaced = BTreeMap::new();
         replaced.insert("postinstall".to_string(), "echo swapped".to_string());
-        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-new"), &replaced).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-new"),
+            &PackageSnapshot::scripts_only(replaced.clone()),
+        )
+        .unwrap();
 
         let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
         assert_eq!(entry.status, ApprovalStatus::Pending);
@@ -830,14 +900,21 @@ mod tests {
         let context = test_context("edited-copy");
         let mut approved = BTreeMap::new();
         approved.insert("postinstall".to_string(), "echo one".to_string());
-        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &approved).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(approved.clone()),
+        )
+        .unwrap();
         decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
         assert!(scripts_approved(
             &context,
             "demo",
             "1.0.0",
             Some("sha512-a"),
-            &approved
+            &PackageSnapshot::scripts_only(approved.clone())
         ));
 
         // The tarball's integrity is unchanged, but the extracted scripts are not the ones
@@ -845,16 +922,61 @@ mod tests {
         let mut edited = approved.clone();
         edited.insert("postinstall".to_string(), "echo evil".to_string());
         assert!(
-            !scripts_approved(&context, "demo", "1.0.0", Some("sha512-a"), &edited),
+            !scripts_approved(
+                &context,
+                "demo",
+                "1.0.0",
+                Some("sha512-a"),
+                &PackageSnapshot::scripts_only(edited.clone())
+            ),
             "a store copy edited after the decision is not approved"
         );
 
         // Filing it again re-pends the entry but keeps the approved scripts, so `show`
         // still prints what the edit changed.
-        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &edited).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(edited.clone()),
+        )
+        .unwrap();
         let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
         assert_eq!(entry.status, ApprovalStatus::Pending);
         assert_eq!(entry.scripts["postinstall"], "echo one");
+    }
+
+    #[test]
+    fn a_copy_edited_anywhere_is_not_covered_by_it() {
+        let context = test_context("edited-tree");
+        let mut snapshot = PackageSnapshot::default();
+        snapshot
+            .scripts
+            .insert("postinstall".to_string(), "echo one".to_string());
+        snapshot.tree = "digest-of-the-approved-tree".to_string();
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &snapshot).unwrap();
+        decide(&context, "demo@1.0.0", ApprovalStatus::Approved);
+        assert!(scripts_approved(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &snapshot
+        ));
+
+        // Same scripts, different bytes somewhere else in the entry.
+        let mut edited = snapshot.clone();
+        edited.tree = "digest-of-an-edited-tree".to_string();
+        assert!(
+            !scripts_approved(&context, "demo", "1.0.0", Some("sha512-a"), &edited),
+            "an edit anywhere in the store copy is not approved"
+        );
+
+        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &edited).unwrap();
+        let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Pending);
+        assert_eq!(entry.tree, "digest-of-the-approved-tree");
     }
 
     #[test]
@@ -878,9 +1000,16 @@ mod tests {
             "demo",
             "1.0.0",
             Some("sha512-a"),
-            &scripts
+            &PackageSnapshot::scripts_only(scripts.clone())
         ));
-        record_pending_approval(&context, "demo", "1.0.0", Some("sha512-a"), &scripts).unwrap();
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(scripts.clone()),
+        )
+        .unwrap();
         let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
         assert_eq!(entry.status, ApprovalStatus::Approved);
         assert_eq!(entry.scripts["postinstall"], "echo one");
@@ -1226,6 +1355,11 @@ pub struct ApprovalEntry {
     /// shown as a change. Empty for package entries, whose code is pinned by `integrity`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scripts: BTreeMap<String, String>,
+    /// A digest of the extracted tree the decision covered, so any file edited in the store
+    /// copy afterwards is caught before its scripts run. Empty for project entries and for
+    /// packages recorded before trees were hashed.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tree: String,
 }
 
 /// Package approval status.

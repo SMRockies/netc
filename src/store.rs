@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as AnyhowContext, Result};
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::config::Context;
 use crate::link;
@@ -116,6 +117,76 @@ impl<'a> Default for EnsureOptions<'a> {
     }
 }
 
+/// The verifiable state of a store entry: the scripts that would run and a digest of the
+/// whole extracted tree, so an edit to any file in it is caught before anything runs.
+pub fn snapshot(
+    dir: &Path,
+    declared: &BTreeMap<String, String>,
+) -> Result<crate::config::PackageSnapshot> {
+    Ok(crate::config::PackageSnapshot {
+        scripts: scripts::gated_map(declared),
+        tree: tree_digest(dir)?,
+    })
+}
+
+/// The digest of the store entry `key` names, or `None` when it cannot be read.
+pub fn tree_for(context: &Context, key: &str) -> Option<String> {
+    let (name, version) = key.split_once('@')?;
+    tree_digest(&package_dir(context, name, version)).ok()
+}
+
+/// A digest of the whole extracted entry: every file's path and bytes in sorted order, so an
+/// edit anywhere under it changes the digest. A link is its target, not what it points at,
+/// and two kinds of entry are left out: the install record (netc's own bookkeeping) and the
+/// `node_modules` links into other entries (their code is theirs to verify).
+pub fn tree_digest(dir: &Path) -> Result<String> {
+    let mut files = Vec::new();
+    collect_files(dir, Path::new(""), &mut files)?;
+    files.sort();
+    let mut hasher = Sha256::new();
+    for relative in &files {
+        let path = dir.join(relative);
+        hasher.update(relative.to_string_lossy().as_bytes());
+        hasher.update(b"\0");
+        let metadata =
+            fs::symlink_metadata(&path).with_context(|| format!("reading {}", path.display()))?;
+        if metadata.is_symlink() {
+            let target = fs::read_link(&path)
+                .with_context(|| format!("reading the link {}", path.display()))?;
+            hasher.update(b"link\0");
+            hasher.update(target.to_string_lossy().as_bytes());
+            continue;
+        }
+        let bytes = fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+    Ok(util::to_hex(&hasher.finalize()))
+}
+
+/// Relative paths of every file under `relative` that belongs to this entry.
+fn collect_files(root: &Path, relative: &Path, files: &mut Vec<PathBuf>) -> Result<()> {
+    let dir = root.join(relative);
+    let entries = fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("listing {}", dir.display()))?;
+        let name = entry.file_name();
+        let child = relative.join(&name);
+        let kind = entry
+            .file_type()
+            .with_context(|| format!("reading the kind of {}", child.display()))?;
+        if kind.is_dir() {
+            if name == "node_modules" {
+                continue;
+            }
+            collect_files(root, &child, files)?;
+        } else if name != MARKER {
+            files.push(child);
+        }
+    }
+    Ok(())
+}
+
 pub fn package_dir(context: &Context, name: &str, version: &str) -> PathBuf {
     let mut path = context.packages_dir.clone();
     for part in name.split('/') {
@@ -191,19 +262,27 @@ pub fn ensure_package(
             // What the entry would run now, read from the extracted package rather than
             // from the marker: a store copy can be edited after the decision was recorded.
             let declared = scripts::package_scripts(&dir)?;
+            let has_scripts = !scripts::install_events(&declared).is_empty();
+            // Hashing the tree costs time, so only a package that would run code is checked:
+            // for the rest there is nothing the decision could release.
+            let snapshot = if has_scripts {
+                snapshot(&dir, &declared)?
+            } else {
+                crate::config::PackageSnapshot::default()
+            };
             if !crate::config::scripts_approved(
                 context,
                 name,
                 version,
                 meta.integrity.as_deref(),
-                &declared,
+                &snapshot,
             ) {
                 if let Err(error) = crate::config::record_pending_approval(
                     context,
                     name,
                     version,
                     meta.integrity.as_deref(),
-                    &scripts::gated_map(&declared),
+                    &snapshot,
                 ) {
                     note_unrecorded_approval(&error);
                 }
@@ -398,15 +477,14 @@ fn install_package(
         .dist
         .as_ref()
         .and_then(|dist| dist.integrity.clone());
+    let snapshot = if has_scripts {
+        snapshot(&staging, &package_scripts)?
+    } else {
+        crate::config::PackageSnapshot::default()
+    };
     let scripts_allowed = has_scripts
         && !context.ignore_scripts
-        && crate::config::scripts_approved(
-            context,
-            name,
-            version,
-            integrity.as_deref(),
-            &package_scripts,
-        );
+        && crate::config::scripts_approved(context, name, version, integrity.as_deref(), &snapshot);
     if scripts_allowed {
         scripts::run_install_scripts(
             &staging,
@@ -423,7 +501,7 @@ fn install_package(
             name,
             version,
             integrity.as_deref(),
-            &scripts::gated_map(&package_scripts),
+            &snapshot,
         ) {
             note_unrecorded_approval(&error);
         }
