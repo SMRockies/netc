@@ -232,11 +232,6 @@ pub fn save_approvals(
     Ok(())
 }
 
-/// Path to the lock that serialises approvals writes.
-fn approvals_lock_path(context: &Context) -> PathBuf {
-    context.home.join("approved.json.lock")
-}
-
 /// Applies `change` to the approvals map as one locked read-modify-write, so two installs
 /// filing pending entries cannot lose each other's write to the last one. The change says
 /// whether it left anything to save. A file that cannot be read is reported, never
@@ -245,7 +240,10 @@ pub fn update_approvals(
     context: &Context,
     change: impl FnOnce(&mut BTreeMap<String, ApprovalEntry>) -> Result<bool>,
 ) -> Result<()> {
-    let _lock = crate::lock::FileLock::acquire(&approvals_lock_path(context), "approved.json")?;
+    // The lock file stays behind on purpose, like the store's entry locks: deleting a held
+    // lock file is what lets two processes lock different inodes under one name.
+    let _lock =
+        crate::lock::FileLock::acquire(&context.home.join("approved.json.lock"), "approved.json")?;
     let mut approvals = load_approvals_or_error(context)?;
     if change(&mut approvals)? {
         save_approvals(context, &approvals)?;
@@ -310,6 +308,7 @@ pub fn record_pending_approval(
                         status: ApprovalStatus::Pending,
                         approved_at: 0,
                         project: false,
+                        scripts: BTreeMap::new(),
                     },
                 );
             }
@@ -333,6 +332,18 @@ pub fn project_scripts_hash(project: &Manifest) -> String {
         hasher.update([0u8]);
     }
     util::to_hex(&hasher.finalize())
+}
+
+/// The gated scripts of a project as recorded with its decision: the same events and the
+/// same trimming the gate uses, so a later edit can be shown as a change against them.
+pub fn project_scripts_snapshot(project: &Manifest) -> BTreeMap<String, String> {
+    PROJECT_EVENTS
+        .iter()
+        .filter_map(|event| {
+            let body = project.scripts.get(*event)?.trim();
+            (!body.is_empty()).then(|| (event.to_string(), body.to_string()))
+        })
+        .collect()
 }
 
 /// Whether a project may run `preinstall`/`install`/`postinstall` from its own
@@ -381,6 +392,7 @@ pub fn record_pending_project(
                         status: ApprovalStatus::Pending,
                         approved_at: 0,
                         project: true,
+                        scripts: project_scripts_snapshot(project),
                     },
                 );
                 Ok(true)
@@ -964,6 +976,10 @@ pub struct ApprovalEntry {
     /// True when this entry covers a project's own lifecycle scripts, keyed by path.
     #[serde(default)]
     pub project: bool,
+    /// The gated scripts as they were when the decision was recorded, so an edit can be
+    /// shown as a change. Empty for package entries, whose code is pinned by `integrity`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scripts: BTreeMap<String, String>,
 }
 
 /// Package approval status.

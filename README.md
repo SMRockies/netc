@@ -160,7 +160,10 @@ an entry: from the extracted store copy for a package, and from the project's ow
 is what would run — the listing's integrity only proves which tarball was trusted. The
 header repeats what the decision is pinned to (the tarball's integrity, or the scripts'
 fingerprint for a project entry, or `none recorded` when an approval was not pinned to any
-bytes), so the detail view carries both halves of the decision. `approve`, `deny` and `show`
+bytes), so the detail view carries both halves of the decision. When a project entry's scripts
+changed since its decision was recorded, `show` also prints the edit — the lines that
+differ, `-` before and `+` after — so re-approving after a `git pull` is about the change
+rather than the whole body. `approve`, `deny` and `show`
 take a list number, an entry key, or a project path; the path is canonicalised before
 lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
 

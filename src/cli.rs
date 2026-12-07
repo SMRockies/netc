@@ -515,6 +515,75 @@ fn approval_scripts(
         .collect())
 }
 
+/// The per-event edits between the scripts a decision recorded and the scripts on disk, as
+/// `(event, removed lines, added lines)` with the lines both share trimmed off each end. A
+/// block diff rather than a minimal one, but it reads the way an edit is read.
+fn script_changes(
+    recorded: &std::collections::BTreeMap<String, String>,
+    current: &[(String, String)],
+) -> Vec<(String, Vec<String>, Vec<String>)> {
+    let mut changes = Vec::new();
+    for (event, body) in current {
+        let old = recorded.get(event).map(String::as_str).unwrap_or("");
+        if old != body {
+            let (removed, added) = changed_lines(old, body);
+            changes.push((event.clone(), removed, added));
+        }
+    }
+    // An event that was recorded and is gone now is a change worth seeing too.
+    for (event, old) in recorded {
+        if !current.iter().any(|(name, _)| name == event) {
+            changes.push((
+                event.clone(),
+                old.lines().map(str::to_string).collect(),
+                Vec::new(),
+            ));
+        }
+    }
+    changes
+}
+
+/// The differing middle of two script bodies, once the lines they share at the start and the
+/// end are trimmed off.
+fn changed_lines(old: &str, new: &str) -> (Vec<String>, Vec<String>) {
+    let old: Vec<&str> = old.lines().collect();
+    let new: Vec<&str> = new.lines().collect();
+    let mut start = 0;
+    while start < old.len() && start < new.len() && old[start] == new[start] {
+        start += 1;
+    }
+    let mut end = 0;
+    while end < old.len() - start
+        && end < new.len() - start
+        && old[old.len() - 1 - end] == new[new.len() - 1 - end]
+    {
+        end += 1;
+    }
+    let lines = |from: &[&str]| from.iter().map(|line| line.to_string()).collect();
+    (
+        lines(&old[start..old.len() - end]),
+        lines(&new[start..new.len() - end]),
+    )
+}
+
+fn print_script_changes(
+    recorded: &std::collections::BTreeMap<String, String>,
+    current: &[(String, String)],
+) {
+    for (event, removed, added) in script_changes(recorded, current) {
+        println!(
+            "  {} {event}",
+            util::yellow("changed since the recorded decision:")
+        );
+        for line in removed {
+            println!("    {}", util::red(&format!("- {line}")));
+        }
+        for line in added {
+            println!("    {}", util::green(&format!("+ {line}")));
+        }
+    }
+}
+
 /// The key of the entry a decision argument names. A number printed by the listing picks
 /// that entry (so a key need not be pasted), a key is used as typed, and a project path is
 /// canonicalised with the same [`crate::config::project_key`] that recorded it, so
@@ -546,11 +615,12 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
 
     if params.is_empty() {
         // `--check` is the same view CI needs, with the pending count as an exit status.
-        let rows = listing_rows(&entries, flags.pending || flags.check);
+        let pending_only = flags.pending || flags.check;
+        let rows = listing_rows(&entries, pending_only);
         if rows.is_empty() {
             println!(
                 "{}",
-                if flags.pending || flags.check {
+                if pending_only {
                     "No pending approvals."
                 } else {
                     "No builds recorded."
@@ -603,11 +673,15 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 );
                 return Ok(0);
             }
-            for (event, body) in scripts {
+            for (event, body) in &scripts {
                 println!("  {event}:");
                 for line in body.lines() {
                     println!("    {line}");
                 }
+            }
+            // What a re-approval would be about: the edit since the recorded decision.
+            if entry.project && !entry.scripts.is_empty() {
+                print_script_changes(&entry.scripts, &scripts);
             }
             return Ok(0);
         }
@@ -620,6 +694,12 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 };
                 entry.status = crate::config::ApprovalStatus::Approved;
                 entry.approved_at = util::now_secs_i64();
+                // The approval now covers what is on disk, so the next diff starts here.
+                if entry.project {
+                    if let Some(project) = manifest::load(Path::new(&key))? {
+                        entry.scripts = crate::config::project_scripts_snapshot(&project);
+                    }
+                }
                 Ok(true)
             })?;
             println!("Approved: {key}");
@@ -889,7 +969,59 @@ mod tests {
             status: crate::config::ApprovalStatus::Pending,
             approved_at: 0,
             project,
+            scripts: Default::default(),
         }
+    }
+
+    #[test]
+    fn changes_since_a_decision_trim_the_shared_lines() {
+        let mut recorded = std::collections::BTreeMap::new();
+        recorded.insert(
+            "postinstall".to_string(),
+            "npm run build\nnode report.js\necho done".to_string(),
+        );
+        recorded.insert("preinstall".to_string(), "echo setup".to_string());
+        // In the order `install_events` yields, which is what `show` passes in.
+        let current = vec![
+            ("install".to_string(), "node-gyp rebuild".to_string()),
+            (
+                "postinstall".to_string(),
+                "npm run build\nnode upload.js\necho done".to_string(),
+            ),
+        ];
+
+        let changes = script_changes(&recorded, &current);
+        // Only the edited line shows, not the whole body it sits in.
+        assert_eq!(
+            changes,
+            [
+                (
+                    "install".to_string(),
+                    Vec::<String>::new(),
+                    vec!["node-gyp rebuild".to_string()]
+                ),
+                (
+                    "postinstall".to_string(),
+                    vec!["node report.js".to_string()],
+                    vec!["node upload.js".to_string()]
+                ),
+                // A recorded event that is gone counts as a change too.
+                (
+                    "preinstall".to_string(),
+                    vec!["echo setup".to_string()],
+                    Vec::<String>::new()
+                ),
+            ]
+        );
+
+        // An unchanged body produces no diff at all.
+        let mut unchanged = std::collections::BTreeMap::new();
+        unchanged.insert("preinstall".to_string(), "echo setup".to_string());
+        assert!(script_changes(
+            &unchanged,
+            &[("preinstall".to_string(), "echo setup".to_string())]
+        )
+        .is_empty());
     }
 
     #[test]
