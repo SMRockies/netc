@@ -25,7 +25,8 @@ const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ANNOUNCE_AFTER: Duration = Duration::from_secs(1);
 
 pub struct FileLock {
-    file: File,
+    // Held for its `Drop`, not for reading: closing the handle releases the lock.
+    _file: File,
 }
 
 impl FileLock {
@@ -47,7 +48,7 @@ impl FileLock {
         let mut announced = false;
         loop {
             match file.try_lock_exclusive() {
-                Ok(()) => return Ok(Self { file }),
+                Ok(()) => return Ok(Self { _file: file }),
                 Err(error) if contended(&error) => {
                     if !announced && started.elapsed() >= ANNOUNCE_AFTER {
                         eprintln!(

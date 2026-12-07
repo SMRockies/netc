@@ -135,11 +135,10 @@ pub fn now_secs_string() -> String {
 
 /// Get current time as epoch seconds i64.
 pub fn now_secs_i64() -> i64 {
-    let secs = std::time::SystemTime::now()
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or(std::time::Duration::ZERO)
-        .as_secs() as i64;
-    secs
+        .as_secs() as i64
 }
 
 /// A UTC calendar date (`YYYY-MM-DD`) for epoch seconds: the listing shows when a build

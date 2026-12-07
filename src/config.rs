@@ -409,20 +409,16 @@ fn registry_path(context: &Context) -> PathBuf {
 /// Load the project registry from disk. A file written by an older netc has a different
 /// shape and is treated as empty: the next install rebuilds it.
 pub fn load_registry(context: &Context) -> BTreeMap<String, RegistryEntry> {
-    if let Ok(data) = std::fs::read_to_string(&registry_path(context)) {
-        match serde_json::from_str::<BTreeMap<String, RegistryEntry>>(&data) {
-            Ok(map) => map,
-            Err(_) => BTreeMap::new(),
-        }
-    } else {
-        BTreeMap::new()
-    }
+    std::fs::read_to_string(registry_path(context))
+        .ok()
+        .and_then(|data| serde_json::from_str(&data).ok())
+        .unwrap_or_default()
 }
 
 /// Save the project registry to disk.
 pub fn save_registry(context: &Context, registry: &BTreeMap<String, RegistryEntry>) -> Result<()> {
     let data = serde_json::to_string_pretty(registry)?;
-    std::fs::write(&registry_path(context), data)?;
+    std::fs::write(registry_path(context), data)?;
     Ok(())
 }
 
@@ -480,7 +476,7 @@ pub fn record_installation(context: &Context, project_root: &Path, lock: &Lockfi
 /// different shape; treating it as empty would let the first `netc store prune` delete
 /// every installed package, so callers check this before removing anything.
 pub fn registry_is_readable(context: &Context) -> bool {
-    let Ok(data) = std::fs::read_to_string(&registry_path(context)) else {
+    let Ok(data) = std::fs::read_to_string(registry_path(context)) else {
         return false;
     };
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {

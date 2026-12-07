@@ -484,39 +484,6 @@ impl Drop for StagingDir {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn temp_path(tag: &str) -> PathBuf {
-        std::env::temp_dir().join(format!("netc-staging-{}-{tag}", std::process::id()))
-    }
-
-    #[test]
-    fn staging_directory_is_removed_when_not_published() {
-        let path = temp_path("drop");
-        let _ = util::remove_path(&path);
-        fs::create_dir_all(&path).unwrap();
-        {
-            let _staged = StagingDir::new(path.clone());
-        }
-        assert!(!path.exists());
-    }
-
-    #[test]
-    fn published_staging_directory_is_kept() {
-        let path = temp_path("keep");
-        let _ = util::remove_path(&path);
-        fs::create_dir_all(&path).unwrap();
-        {
-            let mut staged = StagingDir::new(path.clone());
-            staged.keep();
-        }
-        assert!(path.exists());
-        let _ = util::remove_path(&path);
-    }
-}
-
 /// Runs the pending lifecycle scripts of a cached store entry and records that they
 /// are done. Used when the entry was created with `--ignore-scripts`.
 fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) -> Result<()> {
@@ -715,9 +682,6 @@ fn reused(
     }
 }
 
-/// Runs the pending lifecycle scripts of a cached store entry and records that they
-/// are done. Used when the entry was created with `--ignore-scripts`.
-
 /// Exposes a dependency's bins in the store package's own `node_modules/.bin`, so
 /// lifecycle scripts (and code that spawns bins by name) can find them.
 fn write_dependency_bins(package_dir: &Path, dependency: &InstalledPackage) -> Result<()> {
@@ -890,4 +854,37 @@ pub fn prune_cache(context: &Context) -> Result<(usize, u64)> {
         }
     }
     Ok((files, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("netc-staging-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn staging_directory_is_removed_when_not_published() {
+        let path = temp_path("drop");
+        let _ = util::remove_path(&path);
+        fs::create_dir_all(&path).unwrap();
+        {
+            let _staged = StagingDir::new(path.clone());
+        }
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn published_staging_directory_is_kept() {
+        let path = temp_path("keep");
+        let _ = util::remove_path(&path);
+        fs::create_dir_all(&path).unwrap();
+        {
+            let mut staged = StagingDir::new(path.clone());
+            staged.keep();
+        }
+        assert!(path.exists());
+        let _ = util::remove_path(&path);
+    }
 }
