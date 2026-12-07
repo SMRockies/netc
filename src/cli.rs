@@ -149,6 +149,7 @@ fn command_init() -> Result<u8> {
 }
 
 fn command_install(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
+    adopt_project_approvals(context);
     if flags.global {
         if params.is_empty() {
             let state = manifest::load_global(context)?;
@@ -653,7 +654,27 @@ fn resolve_approval_key(entries: &[ListedEntry<'_>], argument: &str) -> Result<S
     Ok(argument.to_string())
 }
 
+/// The project this command runs in: the nearest directory with a `netc.json`.
+fn current_project_root() -> Option<std::path::PathBuf> {
+    let dir = std::env::current_dir().ok()?;
+    let root = manifest::project_root(&dir);
+    root.join("netc.json").is_file().then_some(root)
+}
+
+/// Adopts the project's committed approvals before anything here is decided, so a teammate or
+/// a CI job starts from the decisions the repository carries. A file that cannot be read is
+/// reported rather than ignored: the gate stays closed, which is the safe direction.
+fn adopt_project_approvals(context: &Context) {
+    let Some(root) = current_project_root() else {
+        return;
+    };
+    if let Err(error) = crate::config::apply_project_approvals(context, &root) {
+        eprintln!("{} {error}", util::yellow("netc: warn:"));
+    }
+}
+
 fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
+    adopt_project_approvals(context);
     // A file that cannot be read or parsed is reported, not shown as "No builds recorded".
     let approvals = crate::config::load_approvals_or_error(context)?;
     let entries = listed_entries(&approvals);
@@ -690,6 +711,18 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     let action = params[0].to_lowercase();
     if action == "forget" {
         return forget_approvals(context, flags.stale, &approvals, &entries, params.get(1));
+    }
+    if action == "export" {
+        let Some(root) = current_project_root() else {
+            bail!("there is no netc.json here: run `netc approve-builds export` inside a project");
+        };
+        let (path, count) = crate::config::export_project_approvals(context, &root)?;
+        println!("Wrote {count} approval(s) to {}", path.display());
+        println!(
+            "{}",
+            util::dim("commit it: teammates and CI jobs start from these decisions")
+        );
+        return Ok(0);
     }
     let argument = if params.len() > 1 {
         params[1].clone()
@@ -1073,6 +1106,7 @@ MACHINE COMMANDS
   netc store [path|list|prune|verify]
   netc approve-builds [--pending] list and approve/deny lifecycle scripts
   netc approve-builds show <n>    print the scripts an entry would run
+  netc approve-builds export      write netc.approvals.json, so CI and teammates share decisions
   netc approve-builds forget <n>  drop an entry nothing refers to any more
   netc approve-builds forget --stale  drop every entry nothing refers to
   netc doctor                     diagnose the store, links and PATH

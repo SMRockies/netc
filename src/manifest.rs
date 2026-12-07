@@ -61,6 +61,20 @@ pub fn manifest_path(dir: &Path) -> PathBuf {
     dir.join(MANIFEST_FILE)
 }
 
+/// The nearest directory at or above `dir` that holds a `netc.json`, or `dir` itself when
+/// there is none, so a caller can report the absence rather than guess at a parent.
+pub fn project_root(dir: &Path) -> PathBuf {
+    let mut current = dir.to_path_buf();
+    loop {
+        if current.join(MANIFEST_FILE).is_file() {
+            return current;
+        }
+        if !current.pop() {
+            return dir.to_path_buf();
+        }
+    }
+}
+
 pub fn lock_path(dir: &Path) -> PathBuf {
     dir.join(LOCK_FILE)
 }

@@ -71,7 +71,7 @@ C:\Users\<you>\AppData\Local\netc\bin
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries, `verify` reports entries that changed since their decision |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -170,6 +170,15 @@ entry is recorded against the last decision about that package, so `show` names 
 and `show`
 take a list number, an entry key, or a project path; the path is canonicalised before
 lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
+
+`netc approve-builds export` writes `netc.approvals.json` next to `netc.json`: every approved
+package the lockfile pins, with the tarball integrity and the scripts that were seen. Commit
+it like any other file, and the decisions travel with the repository — `netc install` adopts
+them on a machine that has not decided anything yet, so a teammate and a CI runner start from
+what the project already reviewed, and `--check` passes there without anyone approving by
+hand. A decision made on the machine wins over the file: it cannot lift a local denial, and an
+entry without an integrity in it is ignored rather than trusted. Keys are sorted, so a review
+sees only the approvals that actually moved.
 
 `netc approve-builds --check` prints the pending rows and exits 1, so a CI step can refuse a
 build that would otherwise skip scripts silently. It reads the same file every other command

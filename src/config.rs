@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{anyhow, bail, Context as _, Result};
 use sha2::{Digest, Sha256};
 
 use crate::manifest::{Lockfile, Manifest, MANIFEST_FILE};
@@ -254,6 +254,128 @@ pub fn update_approvals(
 /// The key approvals and registry entries are filed under.
 pub fn approval_key(name: &str, version: &str) -> String {
     format!("{name}@{version}")
+}
+
+/// The file a project commits its approvals in, next to `netc.json`.
+pub const PROJECT_APPROVALS: &str = "netc.approvals.json";
+
+/// One package a project says it trusts: the tarball it pinned, and the scripts it saw.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectApproval {
+    pub integrity: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scripts: BTreeMap<String, String>,
+}
+
+/// A project's committed decisions, reviewed like any other file in the repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProjectApprovals {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub approvals: BTreeMap<String, ProjectApproval>,
+}
+
+impl Default for ProjectApprovals {
+    fn default() -> Self {
+        Self {
+            version: 1,
+            approvals: BTreeMap::new(),
+        }
+    }
+}
+
+/// Where the project's approvals live, whether or not the file exists yet.
+pub fn project_approvals_path(project_root: &Path) -> PathBuf {
+    project_root.join(PROJECT_APPROVALS)
+}
+
+/// Adopts the decisions a project commits, for anything this machine has not decided yet.
+/// A local decision wins: the file cannot overrule an approval or a denial made here, so a
+/// denial stays denied even when the repository approves the same package.
+pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result<usize> {
+    let path = project_approvals_path(project_root);
+    if !path.is_file() {
+        return Ok(0);
+    }
+    let file = util::read_json_opt::<ProjectApprovals>(&path)?
+        .ok_or_else(|| anyhow!("{} is empty", path.display()))?;
+    let mut adopted = 0;
+    update_approvals(context, |approvals| {
+        for (key, approval) in &file.approvals {
+            // Without a pin the entry would cover whatever that version serves next, which is
+            // the one thing an approval must not do.
+            if approval.integrity.trim().is_empty() {
+                continue;
+            }
+            match approvals.get_mut(key) {
+                Some(entry) if entry.status != ApprovalStatus::Pending => continue,
+                Some(entry) => {
+                    entry.integrity = approval.integrity.clone();
+                    entry.status = ApprovalStatus::Approved;
+                    entry.approved_at = util::now_secs_i64();
+                    if !approval.scripts.is_empty() {
+                        entry.scripts = approval.scripts.clone();
+                    }
+                }
+                None => {
+                    approvals.insert(
+                        key.clone(),
+                        ApprovalEntry {
+                            integrity: approval.integrity.clone(),
+                            status: ApprovalStatus::Approved,
+                            approved_at: util::now_secs_i64(),
+                            project: false,
+                            scripts: approval.scripts.clone(),
+                            tree: String::new(),
+                        },
+                    );
+                }
+            }
+            adopted += 1;
+        }
+        Ok(adopted > 0)
+    })?;
+    Ok(adopted)
+}
+
+/// Writes the project's decisions: every approved package the lockfile pins, with the tarball
+/// and scripts recorded here, so a teammate or a CI job starts where the repository says it
+/// should. Keys are sorted, so a review only sees what actually moved.
+pub fn export_project_approvals(
+    context: &Context,
+    project_root: &Path,
+) -> Result<(PathBuf, usize)> {
+    let Some(lock) = crate::manifest::load_lock(project_root)? else {
+        bail!(
+            "{} is missing: run `netc install` so the project's packages are pinned, then \
+             export again",
+            crate::manifest::lock_path(project_root).display()
+        );
+    };
+    let approvals = load_approvals(context);
+    let mut file = ProjectApprovals::default();
+    for key in lock.packages.keys() {
+        let Some(entry) = approvals.get(key) else {
+            continue;
+        };
+        if entry.project || entry.status != ApprovalStatus::Approved || entry.integrity.is_empty() {
+            continue;
+        }
+        file.approvals.insert(
+            key.clone(),
+            ProjectApproval {
+                integrity: entry.integrity.clone(),
+                scripts: entry.scripts.clone(),
+            },
+        );
+    }
+    if file.approvals.is_empty() {
+        bail!("nothing to export: no package the lockfile pins has an approved build");
+    }
+    let path = project_approvals_path(project_root);
+    util::write_json(&path, &file)?;
+    Ok((path, file.approvals.len()))
 }
 
 /// What a store entry held when its decision was recorded: the scripts that would run and a
@@ -945,6 +1067,53 @@ mod tests {
         let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
         assert_eq!(entry.status, ApprovalStatus::Pending);
         assert_eq!(entry.scripts["postinstall"], "echo one");
+    }
+
+    #[test]
+    fn a_project_file_decides_only_what_this_machine_has_not() {
+        let context = test_context("project-file");
+        let project = context.home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let file = ProjectApprovals {
+            version: 1,
+            approvals: BTreeMap::from([(
+                "demo@1.0.0".to_string(),
+                ProjectApproval {
+                    integrity: "sha512-a".to_string(),
+                    scripts: BTreeMap::from([("install".to_string(), "echo built".to_string())]),
+                },
+            )]),
+        };
+        util::write_json(&project_approvals_path(&project), &file).unwrap();
+
+        assert_eq!(apply_project_approvals(&context, &project).unwrap(), 1);
+        let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Approved);
+        assert_eq!(entry.integrity, "sha512-a");
+        assert_eq!(entry.scripts["install"], "echo built");
+
+        // A decision made here wins: the file cannot lift a denial.
+        decide(&context, "demo@1.0.0", ApprovalStatus::Denied);
+        assert_eq!(apply_project_approvals(&context, &project).unwrap(), 0);
+        assert_eq!(
+            load_approvals(&context)["demo@1.0.0"].status,
+            ApprovalStatus::Denied
+        );
+
+        // An entry with no pin decides nothing, so it is not adopted.
+        let unpinned = ProjectApprovals {
+            version: 1,
+            approvals: BTreeMap::from([(
+                "other@1.0.0".to_string(),
+                ProjectApproval {
+                    integrity: String::new(),
+                    scripts: BTreeMap::new(),
+                },
+            )]),
+        };
+        util::write_json(&project_approvals_path(&project), &unpinned).unwrap();
+        assert_eq!(apply_project_approvals(&context, &project).unwrap(), 0);
+        assert!(!load_approvals(&context).contains_key("other@1.0.0"));
     }
 
     #[test]
