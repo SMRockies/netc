@@ -1,6 +1,5 @@
-# The one pin: CI installs the active toolchain (`rustup install` with no argument), which is
-# whatever this file says, and local `cargo`/`clippy` read the same file — so the two cannot
-# disagree. Bump it together with the lint fixes a new release needs.
+# The one pin: CI installs the active toolchain, which is whatever this file says, and local
+# cargo/clippy read the same file. Bump it with the lint fixes a new release needs.
 [toolchain]
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]

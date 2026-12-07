@@ -19,9 +19,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # The version lives in rust-toolchain.toml and nowhere else: `rustup install` with no
-      # toolchain installs the active one, which is the channel that file pins, so nothing
-      # here can drift from it or has to be kept in step with it.
+      # The version lives only in rust-toolchain.toml: `rustup install` with no toolchain
+      # installs the active one, which is the channel that file pins.
       - name: Install Rust
         shell: bash
         run: |
@@ -39,9 +38,8 @@ jobs:
       - name: Test
         run: cargo test --locked
 
-      # A throwaway home keeps the gate clear of any real store, so nothing it records
-      # outlives the job. `install` is what files an approval at all, so it runs first;
-      # `--check` then exits non-zero while anything sits pending.
+      # A throwaway home keeps this clear of any real store, so nothing it records outlives
+      # the job; `install` is what files an approval at all, so it runs first.
       - name: Pending approvals
         shell: bash
         run: |
@@ -53,6 +51,6 @@ jobs:
           trap 'rm -rf "$home"' EXIT
           cargo run --quiet -- install
           if ! cargo run --quiet -- approve-builds --check; then
-            echo "::error::netc.json declares a lifecycle script that nothing approved, and this job's NETC_HOME is a throwaway, so it cannot be approved here: delete the script from netc.json, or replace this gate with one that seeds a home from a decision that can be committed."
+            echo "::error::netc.json declares a lifecycle script that nothing approved, and this job's NETC_HOME is a throwaway, so it cannot be approved here: delete the script from netc.json."
             exit 1
           fi
