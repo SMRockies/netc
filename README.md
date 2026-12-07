@@ -123,7 +123,10 @@ netc never runs them for a version you have not approved:
   entry and marks it `scripts_run`, so they run once per version and every project
   shares the result;
 * `deny` keeps them off, and a re-published tarball for the same version goes back to
-  pending because its integrity changed.
+  pending because its integrity changed;
+* an install that skipped scripts says so on stderr, naming the package or the project
+  and pointing at `netc approve-builds`, so a quiet install is one where nothing was
+  held back.
 
 `--ignore-scripts` skips every lifecycle script for that run and files nothing. The
 store keeps `scripts_run` in `meta\<name>@<version>.json`, so an entry whose scripts were
@@ -132,7 +135,7 @@ skipped is completed later instead of being downloaded again.
 ## Approving builds
 
 ```console
-netc approve-builds                        # list entries that are still pending
+netc approve-builds                        # list entries awaiting a decision
 netc approve-builds approve 1              # mark the first listed entry approved
 netc approve-builds approve express@5.1.0  # or name the entry directly
 netc approve-builds deny 2                 # mark the second listed entry denied

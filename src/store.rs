@@ -195,6 +195,7 @@ pub fn ensure_package(
                     version,
                     meta.integrity.as_deref(),
                 );
+                note_skipped_scripts(name, version);
                 return Ok(reused(context, name, version, dir, meta));
             }
             let lock = lock::FileLock::acquire(&entry_lock(context, name, version), &key)?;
@@ -401,6 +402,7 @@ fn install_package(
         // and keep the store entry script-free until a decision is recorded.
         let _ =
             crate::config::record_pending_approval(context, name, version, integrity.as_deref());
+        note_skipped_scripts(name, version);
     }
 
     // A fresh store has no `packages/<name>` directory yet, and `fs::rename` needs the
@@ -823,6 +825,17 @@ pub fn with_dependencies(context: &Context, roots: &BTreeSet<String>) -> Result<
         }
     }
     Ok(seen)
+}
+
+/// Says out loud that a package's lifecycle scripts were skipped. A gate that skips
+/// silently reads as a successful install, so every skip is reported and points at the
+/// command that lifts it.
+fn note_skipped_scripts(name: &str, version: &str) {
+    eprintln!(
+        "{} scripts of {name}@{version} were not run: they need approval (run `netc \
+         approve-builds`)",
+        util::yellow("netc: warn:")
+    );
 }
 
 /// Store entries that nothing references. `netc store prune` reports these and never

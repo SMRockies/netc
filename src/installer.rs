@@ -322,6 +322,13 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
     }
     if !config::project_scripts_approved(context, dir, project) {
         let _ = config::record_pending_project(context, dir, project);
+        // Skipping quietly would look like a finished install, so say which event was
+        // held back and how to release it.
+        eprintln!(
+            "{} this project's {event} was skipped: its scripts need approval (run `netc \
+             approve-builds`)",
+            util::yellow("netc: warn:")
+        );
         return Ok(());
     }
     let name = if project.name.is_empty() {
