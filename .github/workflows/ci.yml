@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The version lives only in rust-toolchain.toml: `rustup install` with no toolchain
       # installs the active one, which is the channel that file pins.
