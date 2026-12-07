@@ -18,6 +18,9 @@ use std::time::Duration;
 /// What a hand-damaged approvals file looks like: a truncated write.
 const CORRUPT: &str = "{ \"left-pad@1.0.0\": ";
 
+/// The sentence both pending-approval sites print when the file cannot be read.
+const UNRECORDED: &str = "could not file this install for approval";
+
 /// A gzipped tarball laid out the way npm publishes one: everything under `package/`.
 fn demo_tarball() -> Vec<u8> {
     let package_json = r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"postinstall":"echo SHOULD-NOT-RUN"}}"#;
@@ -34,11 +37,8 @@ fn demo_tarball() -> Vec<u8> {
             .append_data(&mut header, path, body.as_bytes())
             .expect("writing tarball entry");
     }
-    builder
-        .into_inner()
-        .expect("finishing gzip")
-        .finish()
-        .expect("finishing gzip")
+    let gzip = builder.into_inner().expect("finishing gzip");
+    gzip.finish().expect("finishing the tarball")
 }
 
 fn packument(base: &str) -> String {
@@ -100,7 +100,10 @@ impl Drop for FakeRegistry {
 
 fn netc(home: &Path, registry: &str, project: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_netc"))
-        .args(["--home", &home.to_string_lossy(), "--registry", registry])
+        .arg("--home")
+        .arg(home)
+        .arg("--registry")
+        .arg(registry)
         .args(args)
         .current_dir(project)
         // A store location from the developer's own environment must not leak in.
@@ -131,8 +134,8 @@ fn a_broken_approved_json_is_reported_at_both_pending_approval_sites() {
     // First add: the tarball is extracted, so the pending entry is filed from the path that
     // finishes a fresh store entry.
     let fresh = netc(&home, &registry.base, &project, &["add", "demo@1.0.0"]);
-    let fresh_out = String::from_utf8_lossy(&fresh.stdout).into_owned();
-    let fresh_err = String::from_utf8_lossy(&fresh.stderr).into_owned();
+    let fresh_out = String::from_utf8_lossy(&fresh.stdout);
+    let fresh_err = String::from_utf8_lossy(&fresh.stderr);
     assert!(
         fresh.status.success(),
         "installing should still succeed: {fresh_err}"
@@ -142,7 +145,7 @@ fn a_broken_approved_json_is_reported_at_both_pending_approval_sites() {
         "expected a freshly extracted store entry: {fresh_out}"
     );
     assert!(
-        fresh_err.contains("could not file this install for approval"),
+        fresh_err.contains(UNRECORDED),
         "no warning from the fresh-entry path: {fresh_err}"
     );
     assert!(
@@ -167,8 +170,8 @@ fn a_broken_approved_json_is_reported_at_both_pending_approval_sites() {
     // Second add: the entry is cached with its scripts still unrun, so the pending entry is
     // filed from the reuse path instead.
     let reused = netc(&home, &registry.base, &project, &["add", "demo@1.0.0"]);
-    let reused_out = String::from_utf8_lossy(&reused.stdout).into_owned();
-    let reused_err = String::from_utf8_lossy(&reused.stderr).into_owned();
+    let reused_out = String::from_utf8_lossy(&reused.stdout);
+    let reused_err = String::from_utf8_lossy(&reused.stderr);
     assert!(
         reused.status.success(),
         "reusing a store entry should still succeed: {reused_err}"
@@ -178,7 +181,7 @@ fn a_broken_approved_json_is_reported_at_both_pending_approval_sites() {
         "expected the cached entry to be reused: {reused_out}"
     );
     assert!(
-        reused_err.contains("could not file this install for approval"),
+        reused_err.contains(UNRECORDED),
         "no warning from the reuse path: {reused_err}"
     );
     assert_eq!(
@@ -191,16 +194,16 @@ fn a_broken_approved_json_is_reported_at_both_pending_approval_sites() {
     // about a path that could never record anything.
     std::fs::write(&approvals, "{}\n").expect("repairing the approvals file");
     let repaired = netc(&home, &registry.base, &project, &["install"]);
-    let repaired_err = String::from_utf8_lossy(&repaired.stderr).into_owned();
+    let repaired_err = String::from_utf8_lossy(&repaired.stderr);
     assert!(
-        !repaired_err.contains("could not file this install for approval"),
+        !repaired_err.contains(UNRECORDED),
         "the entry should file once the file is readable: {repaired_err}"
     );
-    let listed = netc(&home, &registry.base, &project, &["approve-builds"]);
-    let listed_out = String::from_utf8_lossy(&listed.stdout).into_owned();
+    // Filed, not merely un-warned about: the entry is in the file.
+    let filed = std::fs::read_to_string(&approvals).expect("reading the approvals file");
     assert!(
-        listed_out.contains("demo@1.0.0") && listed_out.contains("pending"),
-        "the pending entry was not filed: {listed_out}"
+        filed.contains("demo@1.0.0") && filed.contains("Pending"),
+        "the pending entry was not filed: {filed}"
     );
 
     let _ = std::fs::remove_dir_all(&root);
