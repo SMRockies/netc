@@ -19,28 +19,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # Pinned, not `stable`: clippy gains lints in new releases and `-D warnings` turns each
-      # one into a failure on a branch nobody touched. Bump this together with the lint fixes.
-      - name: Toolchain pins agree
+      # The version lives in rust-toolchain.toml and nowhere else: `rustup install` with no
+      # toolchain installs the active one, which is the channel that file pins, so nothing
+      # here can drift from it or has to be kept in step with it.
+      - name: Install Rust
         shell: bash
         run: |
-          channel=$(sed -n 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' rust-toolchain.toml | tr -d '\r')
-          pinned=$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*//p' .github/workflows/ci.yml | tr -d '\r' | head -1)
-          if [ -z "$channel" ] || [ -z "$pinned" ]; then
-            echo "::error::could not read both pins (workflow: '$pinned', rust-toolchain.toml: '$channel')"
-            exit 1
-          fi
-          if [ "$channel" != "$pinned" ]; then
-            echo "::error::rust-toolchain.toml pins $channel but the workflow installs $pinned"
-            exit 1
-          fi
-          echo "both pin Rust $pinned"
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
+          rustup install --profile minimal --component rustfmt --component clippy
+          rustup show active-toolchain
 
       - uses: Swatinem/rust-cache@v2
 
