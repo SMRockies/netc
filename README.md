@@ -338,6 +338,8 @@ fresh approval.
   same way, but keyed by the project path: they run once that checkout is approved, and
   appear in `netc approve-builds` on the first install. Two clones that declare the same
   `name` and `version` approve separately, so approving one never unlocks the other.
+  Events are decided one by one: `--event postinstall` can approve one event while
+  `--event preinstall` refuses another, and a refused event never runs.
   Editing `preinstall`, `install` or `postinstall` files the approval back to pending, so
   a change that arrives with a `git pull` runs only after you approve it again.
   `--ignore-scripts` skips them, and `netc run <script>` runs any script on request
@@ -359,3 +361,15 @@ fresh approval.
 * An entry is extracted, linked and built in `tmp\` and only moved into `packages\`
   once it is complete, so an interrupted install never leaves a half-written package
   behind for another project to link to.
+
+## Where packages come from
+
+netc installs npm packages. It asks an npm-compatible registry (by default
+`https://registry.npmjs.org`) for metadata and tarballs, and checks every download
+against the registry's `integrity` hash. Any package published on npm works, and
+`--registry` or `NETC_REGISTRY` points netc at a mirror or a private registry.
+
+That stays. The plan is to also let a package exist only for netc: a registry can
+publish netc packages, and netc treats it as one more source next to npm. The
+manifest and lockfile will record the source of each package, so one name can come
+from npm or from a netc-only registry without ambiguity. None of this is built yet.
