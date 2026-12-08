@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-08
 
 - **One event at a time.** `netc approve-builds approve <n> --event postinstall` approves a
   single lifecycle event, so a build step can run while an earlier one is refused. An event
