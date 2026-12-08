@@ -46,10 +46,11 @@ fn show_names_a_packages_integrity_and_the_scripts_it_would_run() {
         out.contains(&format!("integrity: {}", registry.integrity)),
         "the header should carry the published integrity: {out}"
     );
-    // The scripts come from the extracted store copy, which is the code that would run.
+    // The scripts come from the extracted store copy, which is the code that would run, and
+    // each one says what its own decision is.
     assert!(
-        out.contains("install:") && out.contains("node build.js"),
-        "the store copy's scripts should print: {out}"
+        out.contains("install (pending):") && out.contains("node build.js"),
+        "the store copy's scripts should print with their decisions: {out}"
     );
 
     // Recording the decision changes the status in the header, not the artifact it names.

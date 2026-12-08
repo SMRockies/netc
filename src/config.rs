@@ -265,6 +265,9 @@ pub struct ProjectApproval {
     pub integrity: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub scripts: BTreeMap<String, String>,
+    /// Events this project decided one way while the entry as a whole says another.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, ApprovalStatus>,
 }
 
 /// A project's committed decisions, reviewed like any other file in the repository.
@@ -317,6 +320,9 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
                     if !approval.scripts.is_empty() {
                         entry.scripts = approval.scripts.clone();
                     }
+                    // The file's per-event decisions arrive with the approval: a teammate
+                    // who refused an event did not approve it for everyone.
+                    entry.events = approval.events.clone();
                 }
                 None => {
                     approvals.insert(
@@ -328,7 +334,7 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
                             project: false,
                             scripts: approval.scripts.clone(),
                             tree: String::new(),
-                            events: BTreeMap::new(),
+                            events: approval.events.clone(),
                         },
                     );
                 }
@@ -363,7 +369,9 @@ pub fn stale_project_approvals(context: &Context, project_root: &Path) -> Result
             continue;
         }
         let carried = file.approvals.get(key).is_some_and(|approval| {
-            approval.integrity == entry.integrity && approval.scripts == entry.scripts
+            approval.integrity == entry.integrity
+                && approval.scripts == entry.scripts
+                && approval.events == entry.events
         });
         if !carried {
             stale.push(key.clone());
@@ -400,6 +408,7 @@ pub fn export_project_approvals(
             ProjectApproval {
                 integrity: entry.integrity.clone(),
                 scripts: entry.scripts.clone(),
+                events: entry.events.clone(),
             },
         );
     }
@@ -653,11 +662,50 @@ pub fn project_scripts_approved(
     project_root: &Path,
     project: &Manifest,
 ) -> bool {
+    project_event_decisions(context, project_root, project)
+        .values()
+        .any(|decision| *decision == ApprovalStatus::Approved)
+}
+
+/// The decision that applies to each of a project's gated events. Editing any body moves the
+/// fingerprint, so an edit puts every event back to pending: the approval was for code that
+/// is no longer there.
+pub fn project_event_decisions(
+    context: &Context,
+    project_root: &Path,
+    project: &Manifest,
+) -> BTreeMap<String, ApprovalStatus> {
     let hash = project_scripts_hash(project);
-    load_approvals(context)
-        .get(&project_key(project_root))
-        .map(|entry| entry.status == ApprovalStatus::Approved && entry.integrity == hash)
-        .unwrap_or(false)
+    let entry = load_approvals(context).remove(&project_key(project_root));
+    let covers = entry.as_ref().is_some_and(|entry| entry.integrity == hash);
+    crate::scripts::gated_map(&project.scripts)
+        .into_keys()
+        .map(|event| {
+            let decision = match &entry {
+                Some(entry) if covers => event_decision(entry, &event).clone(),
+                _ => ApprovalStatus::Pending,
+            };
+            (event, decision)
+        })
+        .collect()
+}
+
+/// Records the tree an entry has after its scripts ran. A build writes output into the
+/// entry, so the copy a decision was recorded from no longer matches; without this every
+/// install would see a change nobody made and file the entry as pending again. The scripts
+/// stay pinned, so an edit to the code that runs is still caught.
+pub fn record_ran_tree(context: &Context, name: &str, version: &str, tree: &str) -> Result<()> {
+    let key = approval_key(name, version);
+    update_approvals(context, |approvals| {
+        let Some(entry) = approvals.get_mut(&key) else {
+            return Ok(false);
+        };
+        if entry.project || entry.tree == tree {
+            return Ok(false);
+        }
+        entry.tree = tree.to_string();
+        Ok(true)
+    })
 }
 
 /// Files a `Pending` entry for a project whose own scripts were skipped, so
@@ -1259,6 +1307,7 @@ mod tests {
                 ProjectApproval {
                     integrity: "sha512-a".to_string(),
                     scripts: BTreeMap::from([("install".to_string(), "echo built".to_string())]),
+                    events: BTreeMap::new(),
                 },
             )]),
         };
@@ -1286,6 +1335,7 @@ mod tests {
                 ProjectApproval {
                     integrity: String::new(),
                     scripts: BTreeMap::new(),
+                    events: BTreeMap::new(),
                 },
             )]),
         };
@@ -1347,6 +1397,7 @@ mod tests {
             ProjectApproval {
                 integrity: "sha512-a".to_string(),
                 scripts: scripts.clone(),
+                events: BTreeMap::new(),
             },
         );
         util::write_json(&project_approvals_path(&project), &file).unwrap();
@@ -1360,6 +1411,7 @@ mod tests {
             ProjectApproval {
                 integrity: "sha512-b".to_string(),
                 scripts: scripts.clone(),
+                events: BTreeMap::new(),
             },
         );
         util::write_json(&project_approvals_path(&project), &file).unwrap();

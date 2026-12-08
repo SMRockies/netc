@@ -27,6 +27,8 @@ struct Flags {
     pending: bool,
     check: bool,
     stale: bool,
+    /// Events named by `--event`, in the order given, so one event can be decided alone.
+    events: Vec<String>,
     home: Option<PathBuf>,
     registry: Option<String>,
 }
@@ -53,6 +55,13 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--pending" => flags.pending = true,
             "--check" => flags.check = true,
             "--stale" => flags.stale = true,
+            "--event" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .with_context(|| "--event needs an event name")?;
+                flags.events.push(value.clone());
+            }
             "-h" | "--help" => return Ok((flags, vec!["help".to_string()])),
             "-v" | "--version" => return Ok((flags, vec!["version".to_string()])),
             "--home" | "--registry" | "--store" => {
@@ -481,13 +490,34 @@ fn listing_rows<'a>(
 /// not an approval has no date worth showing (`deny` leaves `approved_at` stale), and an
 /// approval with no recorded time gets none rather than a misleading 1970-01-01.
 fn decision_column(entry: &crate::config::ApprovalEntry) -> String {
-    match entry.status {
+    let mut text = match entry.status {
         crate::config::ApprovalStatus::Pending => "pending".to_string(),
         crate::config::ApprovalStatus::Denied => "denied".to_string(),
         crate::config::ApprovalStatus::Approved if entry.approved_at > 0 => {
             format!("approved {}", util::date_from_unix(entry.approved_at))
         }
         crate::config::ApprovalStatus::Approved => "approved".to_string(),
+    };
+    // A whole-entry decision does not repeat what every event follows; the events that
+    // differ from it are the ones worth reading.
+    if !entry.events.is_empty() {
+        let overrides = entry
+            .events
+            .iter()
+            .map(|(event, decision)| format!("{event} {}", decision_word(decision)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        text.push_str(&format!(" ({overrides})"));
+    }
+    text
+}
+
+/// The one word a decision gets, for a listing or a script header.
+fn decision_word(decision: &crate::config::ApprovalStatus) -> &'static str {
+    match decision {
+        crate::config::ApprovalStatus::Pending => "pending",
+        crate::config::ApprovalStatus::Approved => "approved",
+        crate::config::ApprovalStatus::Denied => "denied",
     }
 }
 
@@ -837,7 +867,8 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 return Ok(0);
             }
             for (event, body) in &scripts {
-                println!("  {event}:");
+                let decision = crate::config::event_decision(entry, event);
+                println!("  {event} ({}):", decision_word(decision));
                 for line in body.lines() {
                     println!("    {line}");
                 }
@@ -848,7 +879,22 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             }
             return Ok(0);
         }
-        "approve" => {
+        "approve" | "deny" => {
+            let decision = if action == "approve" {
+                crate::config::ApprovalStatus::Approved
+            } else {
+                crate::config::ApprovalStatus::Denied
+            };
+            // Checked before writing: a typo would record a decision about an event that
+            // never runs, which reads as a decision and does nothing.
+            for event in &flags.events {
+                if !scripts::INSTALL_EVENTS.contains(&event.as_str()) {
+                    bail!(
+                        "unknown event {event}: the lifecycle events are {}",
+                        scripts::INSTALL_EVENTS.join(", ")
+                    );
+                }
+            }
             // Decided under the lock: a concurrent install filing an entry must not be lost
             // by this write, nor this decision lost by its.
             crate::config::update_approvals(context, |approvals| {
@@ -857,47 +903,84 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 };
                 // Without a pin the approval would cover whatever tarball this version serves
                 // next, which is exactly what an approval is meant to prevent.
-                if entry.integrity.is_empty() {
+                if decision == crate::config::ApprovalStatus::Approved && entry.integrity.is_empty()
+                {
                     bail!(
                         "{key} has no recorded integrity, so approving it would cover any \
                          tarball published under that version; reinstall it so its bytes can \
                          be pinned (`netc add --force`), or deny it"
                     );
                 }
-                entry.status = crate::config::ApprovalStatus::Approved;
-                entry.approved_at = util::now_secs_i64();
-                // The approval now covers what is on disk, so the next diff starts here.
-                if entry.project {
-                    if let Some(project) = manifest::load(Path::new(&key))? {
-                        entry.scripts = crate::config::project_scripts_snapshot(&project);
+                if flags.events.is_empty() {
+                    entry.status = decision.clone();
+                    // A whole-entry decision covers every event, so no per-event decision
+                    // survives it in either direction.
+                    entry.events.clear();
+                } else {
+                    for event in &flags.events {
+                        entry.events.insert(event.clone(), decision.clone());
                     }
-                } else if let Ok(declared) = store_scripts(context, &key) {
-                    entry.scripts = scripts::gated_map(&declared);
-                    // The approval covers the tree as it is now, so verification compares
-                    // against what was actually approved. If it cannot be read, the old
-                    // digest stays, and the gate keeps refusing the entry rather than
-                    // accepting a tree nobody looked at.
-                    if let Some(tree) = crate::store::tree_for(context, &key) {
-                        entry.tree = tree;
+                    // The entry's status is the default every event inherits, so it follows
+                    // the per-event decisions once no event is left undecided: an approval
+                    // with one refusal is still an approved entry for `--check`.
+                    let undecided = entry
+                        .scripts
+                        .keys()
+                        .any(|event| !entry.events.contains_key(event));
+                    if !entry.scripts.is_empty() && !undecided {
+                        let any_approved = entry
+                            .events
+                            .values()
+                            .any(|decision| *decision == crate::config::ApprovalStatus::Approved);
+                        entry.status = if any_approved {
+                            crate::config::ApprovalStatus::Approved
+                        } else {
+                            crate::config::ApprovalStatus::Denied
+                        };
                     }
+                }
+                if decision == crate::config::ApprovalStatus::Approved {
+                    entry.approved_at = util::now_secs_i64();
+                    pin_decision_to_copy(context, entry, &key)?;
                 }
                 Ok(true)
             })?;
-            println!("Approved: {key}");
-        }
-        "deny" => {
-            crate::config::update_approvals(context, |approvals| {
-                let Some(entry) = approvals.get_mut(&key) else {
-                    bail!("{key} is not an approval entry");
-                };
-                entry.status = crate::config::ApprovalStatus::Denied;
-                Ok(true)
-            })?;
-            println!("Denied: {key}");
+            let verb = if decision == crate::config::ApprovalStatus::Approved {
+                "Approved"
+            } else {
+                "Denied"
+            };
+            if flags.events.is_empty() {
+                println!("{verb}: {key}");
+            } else {
+                println!("{verb}: {key} ({})", flags.events.join(", "));
+            }
         }
         _ => bail!("unknown action {action}, use \"show\", \"approve\", \"deny\" or \"forget\""),
     }
     Ok(0)
+}
+
+/// Points a decision at the code on disk: the scripts and tree it would run, so the gate
+/// compares against what was actually approved rather than what the entry was filed with.
+/// An unreadable copy leaves the old digest in place, and the gate keeps refusing the entry
+/// rather than accepting a tree nobody looked at.
+fn pin_decision_to_copy(
+    context: &Context,
+    entry: &mut crate::config::ApprovalEntry,
+    key: &str,
+) -> Result<()> {
+    if entry.project {
+        if let Some(project) = manifest::load(Path::new(key))? {
+            entry.scripts = crate::config::project_scripts_snapshot(&project);
+        }
+    } else if let Ok(declared) = store_scripts(context, key) {
+        entry.scripts = scripts::gated_map(&declared);
+        if let Some(tree) = crate::store::tree_for(context, key) {
+            entry.tree = tree;
+        }
+    }
+    Ok(())
 }
 
 /// Drops entries from the approvals file. Forgetting is housekeeping, not revocation:
@@ -1187,7 +1270,8 @@ MACHINE COMMANDS
   netc bin                        print the directory that holds global bins
   netc store [path|list|prune|verify]
   netc approve-builds [--pending] list and approve/deny lifecycle scripts
-  netc approve-builds show <n>    print the scripts an entry would run
+  netc approve-builds show <n>    print the scripts an entry would run, and each event's decision
+  netc approve-builds approve <n> --event preinstall   decide one event, not the whole entry
   netc approve-builds export      write netc.approvals.json, so CI and teammates share decisions
   netc approve-builds log         show what lifecycle scripts have actually run
   netc approve-builds forget <n>  drop an entry nothing refers to any more
@@ -1203,6 +1287,7 @@ OPTIONS
       --pending    with approve-builds, list only entries awaiting a decision
       --check      with approve-builds, exit non-zero while anything is pending (CI)
       --stale      with approve-builds forget, drop every entry nothing refers to
+      --event <n>  with approve-builds approve/deny, decide one event (repeatable)
   -f, --force      re-download and re-extract
       --home <dir> override the store location (also NETC_HOME)
       --registry <url>  override the registry (also NETC_REGISTRY)

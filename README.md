@@ -122,7 +122,7 @@ Windows, in PowerShell:
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries, `verify` reports entries that changed since their decision |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit; `log` lists what has actually run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve` and `deny` take `--event <name>` to decide one lifecycle event; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit; `log` lists what has actually run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -195,6 +195,8 @@ netc approve-builds deny 2                 # deny (or revoke) the entry numbered
 netc approve-builds --pending              # hide entries that were already decided
 netc approve-builds show 2                 # print the scripts entry 2 would run
 netc approve-builds --check                # exit non-zero while anything is pending
+netc approve-builds approve 2 --event postinstall   # decide one event, not the whole entry
+netc approve-builds deny 2 --event preinstall       # run the build, refuse the extra step
 netc approve-builds forget --stale         # drop approvals nothing refers to any more
 ```
 
@@ -207,6 +209,16 @@ $ netc approve-builds
 
 Approved rows carry the date the decision was recorded (UTC), so the listing doubles as a
 small audit trail of what was trusted, and when.
+
+A decision can cover a whole entry or one event. `--event` names a single event, and it
+repeats: `netc approve-builds approve 2 --event postinstall --event install`. The store then
+runs only the events you approved, says which ones it skipped and why, and remembers which
+ones ran, so approving `preinstall` an hour later runs that event alone. An event with no
+decision follows the entry's status, and the entry itself stays pending until every event is
+decided: silence is not a decision, so `--check` still fails until you approve or deny the
+rest. A refusal is not final; approving the whole entry clears it, and only the events that
+never ran run then. The commands accept `preinstall`, `install` and `postinstall` and refuse
+anything else, so a typo cannot record a decision that never applies.
 
 `netc approve-builds show 2` prints the `preinstall`, `install` and `postinstall` bodies of
 an entry: from the extracted store copy for a package, and from the project's own
@@ -225,7 +237,8 @@ take a list number, an entry key, or a project path; the path is canonicalised b
 lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\work\app`.
 
 `netc approve-builds export` writes `netc.approvals.json` next to `netc.json`: every approved
-package the lockfile pins, with the tarball integrity and the scripts that were seen. Commit
+package the lockfile pins, with the tarball integrity, the scripts that were seen, and any
+per-event decision. Commit
 it like any other file, and the decisions travel with the repository — `netc install` adopts
 them on a machine that has not decided anything yet, so a teammate and a CI runner start from
 what the project already reviewed, and `--check` passes there without anyone approving by
@@ -270,7 +283,10 @@ The pin is checked against the store copy too, not only against the install reco
 scripts run, the extracted package must match the decision — its lifecycle scripts and a
 digest of every file in it — so an entry edited after it was approved goes back to pending
 and its scripts are skipped. The tree is only hashed for packages that would run something;
-the links to other store entries and netc's own install record are not part of it.
+the links to other store entries and netc's own install record are not part of it. When a
+package is decided one event at a time, the digest is recorded again after each run, because
+the build writes into the entry: the check then covers what changes between one run and the
+next, instead of reporting the build's own output as tampering.
 
 That check only runs while a package's scripts have not run yet, so an entry edited after the
 build is found with `netc store verify` instead: it lists every entry whose scripts or files

@@ -535,7 +535,7 @@ fn install_package(
         .dist
         .as_ref()
         .and_then(|dist| dist.integrity.clone());
-    let snapshot = if has_scripts {
+    let at_filing = if has_scripts {
         snapshot(&staging, &package_scripts)?
     } else {
         crate::config::PackageSnapshot::default()
@@ -547,7 +547,7 @@ fn install_package(
             version,
             integrity.as_deref(),
             &package_scripts,
-            Some(&snapshot.tree),
+            Some(&at_filing.tree),
         )
     } else {
         BTreeMap::new()
@@ -566,15 +566,27 @@ fn install_package(
             std::slice::from_ref(&context.bin_dir),
         )?
     };
+    if !ran.is_empty() {
+        // The build wrote output into the entry, so the decision covers the copy as it is
+        // now rather than the state before the run.
+        if let Err(error) =
+            crate::config::record_ran_tree(context, name, version, &tree_digest(&staging)?)
+        {
+            note_unrecorded_approval(&error);
+        }
+    }
     let ran: BTreeSet<String> = ran.into_iter().map(|event| event.to_string()).collect();
     if has_scripts && !context.ignore_scripts {
+        // Read after the run: filing the entry compares this digest with the one recorded,
+        // and the approved events just added their output to the staging copy.
+        let after_run = snapshot(&staging, &package_scripts)?;
         // File anything still undecided, and say which events will not run and why.
         note_unrun_events(
             context,
             name,
             version,
             integrity.as_deref(),
-            &snapshot,
+            &after_run,
             &decisions,
             &ran,
         );
@@ -674,14 +686,14 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
     }
     // The tree digest is the last check before running, which is why this happens under the
     // entry's lock: the cheaper look in `ensure_package` only reads the marker.
-    let snapshot = snapshot(dir, &meta.scripts)?;
+    let before_run = snapshot(dir, &meta.scripts)?;
     let decisions = crate::config::package_event_decisions(
         context,
         &meta.name,
         &meta.version,
         meta.integrity.as_deref(),
         &meta.scripts,
-        Some(&snapshot.tree),
+        Some(&before_run.tree),
     );
     let done = meta.ran_events(&meta.scripts);
     let runnable = gated_to_run(&meta.scripts, &decisions, &done);
@@ -698,19 +710,30 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
         let mut done = done;
         done.extend(ran.into_iter().map(|event| event.to_string()));
         meta.ran = Some(done.into_iter().collect());
+        // The build wrote output into the entry: record what the decision now covers, so the
+        // next event is checked against the copy it will run in, not against the state
+        // before the first one.
+        if let Err(error) =
+            crate::config::record_ran_tree(context, &meta.name, &meta.version, &tree_digest(dir)?)
+        {
+            note_unrecorded_approval(&error);
+        }
     }
     // Every event has now run or been denied; until then the entry stays open, so a later
     // approval still gets its event.
     meta.scripts_run = decisions
         .values()
         .all(|decision| *decision != ApprovalStatus::Pending);
+    // Read after the run: filing the entry compares this digest with the one recorded, and
+    // the build just added its output to the entry.
+    let after_run = snapshot(dir, &meta.scripts)?;
     let done = meta.ran_events(&meta.scripts);
     note_unrun_events(
         context,
         &meta.name,
         &meta.version,
         meta.integrity.as_deref(),
-        &snapshot,
+        &after_run,
         &decisions,
         &done,
     );

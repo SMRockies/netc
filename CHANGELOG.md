@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **One event at a time.** `netc approve-builds approve <n> --event postinstall` approves a
+  single lifecycle event, so a build step can run while an earlier one is refused. An event
+  without its own decision follows the entry's status, and an entry stays pending until every
+  event is decided. The store runs only the approved events, records which ones ran, and does
+  not run an approval twice. A committed `netc.approvals.json` carries the per-event decisions
+  too.
+
 ## 0.2.0 — 2026-12-08
 
 - **Lifecycle scripts need approval.** `preinstall`, `install` and `postinstall` run only

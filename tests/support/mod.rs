@@ -109,6 +109,14 @@ impl FakeRegistry {
         )])
     }
 
+    /// One package with two gated events, so one can be decided and the other not.
+    pub fn start_with_two_events() -> Self {
+        Self::serve(vec![(
+            "1.0.0",
+            r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"preinstall":"echo pre > pre.txt","postinstall":"echo post > post.txt"}}"#,
+        )])
+    }
+
     /// One package whose approved install script fails, so a run can end badly on purpose.
     pub fn start_with_failing_script() -> Self {
         Self::serve(vec![(

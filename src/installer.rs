@@ -320,23 +320,35 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
     if !has_event {
         return Ok(());
     }
-    if !config::project_scripts_approved(context, dir, project) {
-        // A project whose approval cannot be filed still needs to be pointed at the file
-        // that is unreadable, not just told that scripts were skipped.
-        if let Err(error) = config::record_pending_project(context, dir, project) {
+    let decisions = config::project_event_decisions(context, dir, project);
+    match decisions.get(event) {
+        Some(config::ApprovalStatus::Approved) => {}
+        Some(config::ApprovalStatus::Denied) => {
             eprintln!(
-                "{} could not file this project for approval: {error:#}",
+                "{} this project's {event} was skipped: you denied it (run `netc \
+                 approve-builds`)",
                 util::yellow("netc: warn:")
             );
+            return Ok(());
         }
-        // Skipping quietly would look like a finished install, so say which event was
-        // held back and how to release it.
-        eprintln!(
-            "{} this project's {event} was skipped: its scripts need approval (run `netc \
-             approve-builds`)",
-            util::yellow("netc: warn:")
-        );
-        return Ok(());
+        _ => {
+            // A project whose approval cannot be filed still needs to be pointed at the file
+            // that is unreadable, not just told that scripts were skipped.
+            if let Err(error) = config::record_pending_project(context, dir, project) {
+                eprintln!(
+                    "{} could not file this project for approval: {error:#}",
+                    util::yellow("netc: warn:")
+                );
+            }
+            // Skipping quietly would look like a finished install, so say which event was
+            // held back and how to release it.
+            eprintln!(
+                "{} this project's {event} was skipped: its scripts need approval (run `netc \
+                 approve-builds`)",
+                util::yellow("netc: warn:")
+            );
+            return Ok(());
+        }
     }
     let name = if project.name.is_empty() {
         dir.file_name()
