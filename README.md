@@ -220,6 +220,10 @@ rest. A refusal is not final; approving the whole entry clears it, and only the 
 never ran run then. The commands accept `preinstall`, `install` and `postinstall` and refuse
 anything else, so a typo cannot record a decision that never applies.
 
+Do not go back to a netc that predates this once you have used `--event`. The older program
+does not read the per-event decisions, so it sees only the entry's status and treats a
+narrowed entry as a full approval. `postinstall` still runs, and `preinstall` runs too.
+
 `netc approve-builds show 2` prints the `preinstall`, `install` and `postinstall` bodies of
 an entry: from the extracted store copy for a package, and from the project's own
 `netc.json` for a project entry. It is the same selection the gate makes, so what it shows

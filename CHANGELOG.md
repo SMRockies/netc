@@ -7,7 +7,8 @@
   without its own decision follows the entry's status, and an entry stays pending until every
   event is decided. The store runs only the approved events, records which ones ran, and does
   not run an approval twice. A committed `netc.approvals.json` carries the per-event decisions
-  too.
+  too. Do not downgrade to an older netc after using `--event`: the older version ignores the
+  per-event decisions and treats a narrowed entry as a full approval.
 
 ## 0.2.0 — 2026-12-08
 
