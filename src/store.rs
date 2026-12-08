@@ -23,7 +23,7 @@ use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::Context;
+use crate::config::{ApprovalStatus, Context};
 use crate::link;
 use crate::lock;
 use crate::manifest::LockPackage;
@@ -53,11 +53,16 @@ pub struct PackageMeta {
     /// The install-time scripts from the package's own package.json.
     #[serde(default)]
     pub scripts: BTreeMap<String, String>,
-    /// Whether those scripts have run. False when the entry was built without an
-    /// approval (or with `--ignore-scripts`); a later install runs them once the
-    /// version is approved.
+    /// Whether those scripts are done: every gated event has run or been denied. False
+    /// when the entry was built without a decision (or with `--ignore-scripts`); a later
+    /// install runs what is approved by then.
     #[serde(default)]
     pub scripts_run: bool,
+    /// The events that have actually run, so approving one event later does not rerun the
+    /// others. `None` on entries written before events were tracked, where `scripts_run`
+    /// then covers the whole set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ran: Option<Vec<String>>,
     /// Peer versions linked into this entry. `None` means the entry predates peer
     /// handling; it is completed the first time it is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,6 +83,7 @@ impl PackageMeta {
             license: None,
             scripts: BTreeMap::new(),
             scripts_run: true,
+            ran: None,
             peers: Some(BTreeMap::new()),
             installed_at: util::now_secs_string(),
         }
@@ -299,7 +305,11 @@ pub fn ensure_package(
             if meta.peers.is_none() && !options.ancestors.contains(&key) {
                 meta = complete_peers(context, name, version, &dir, &meta, options)?;
             }
-            if meta.scripts_run || context.ignore_scripts {
+            // A finished entry still needs a look when a decision arrived for an event that
+            // has not run: the marker alone says which events are done.
+            if context.ignore_scripts
+                || (meta.scripts_run && !has_outstanding_events(context, &meta))
+            {
                 return Ok(reused(context, name, version, dir, meta));
             }
             // The entry is complete but its lifecycle scripts have not run. They only
@@ -316,23 +326,25 @@ pub fn ensure_package(
             } else {
                 crate::config::PackageSnapshot::default()
             };
-            if !crate::config::scripts_approved(
+            let decisions = crate::config::package_event_decisions(
                 context,
                 name,
                 version,
                 meta.integrity.as_deref(),
-                &snapshot,
-            ) {
-                if let Err(error) = crate::config::record_pending_approval(
+                &declared,
+                Some(&snapshot.tree),
+            );
+            let done = meta.ran_events(&declared);
+            if gated_to_run(&declared, &decisions, &done).is_empty() {
+                note_unrun_events(
                     context,
                     name,
                     version,
                     meta.integrity.as_deref(),
                     &snapshot,
-                ) {
-                    note_unrecorded_approval(&error);
-                }
-                note_skipped_scripts(name, version);
+                    &decisions,
+                    &done,
+                );
                 return Ok(reused(context, name, version, dir, meta));
             }
             let lock = lock::FileLock::acquire(&entry_lock(context, name, version), &key)?;
@@ -528,32 +540,51 @@ fn install_package(
     } else {
         crate::config::PackageSnapshot::default()
     };
-    let scripts_allowed = has_scripts
-        && !context.ignore_scripts
-        && crate::config::scripts_approved(context, name, version, integrity.as_deref(), &snapshot);
-    if scripts_allowed {
+    let decisions = if has_scripts && !context.ignore_scripts {
+        crate::config::package_event_decisions(
+            context,
+            name,
+            version,
+            integrity.as_deref(),
+            &package_scripts,
+            Some(&snapshot.tree),
+        )
+    } else {
+        BTreeMap::new()
+    };
+    let runnable = gated_to_run(&package_scripts, &decisions, &BTreeSet::new());
+    let ran = if runnable.is_empty() {
+        Vec::new()
+    } else {
         scripts::run_install_scripts(
             Some(context),
             &staging,
             name,
             version,
             &package_scripts,
+            &runnable,
             std::slice::from_ref(&context.bin_dir),
-        )?;
-    } else if has_scripts && !context.ignore_scripts {
-        // This package wants to run code on install. File it for `netc approve-builds`
-        // and keep the store entry script-free until a decision is recorded.
-        if let Err(error) = crate::config::record_pending_approval(
+        )?
+    };
+    let ran: BTreeSet<String> = ran.into_iter().map(|event| event.to_string()).collect();
+    if has_scripts && !context.ignore_scripts {
+        // File anything still undecided, and say which events will not run and why.
+        note_unrun_events(
             context,
             name,
             version,
             integrity.as_deref(),
             &snapshot,
-        ) {
-            note_unrecorded_approval(&error);
-        }
-        note_skipped_scripts(name, version);
+            &decisions,
+            &ran,
+        );
     }
+    // Nothing left to do once every gated event has run or been denied.
+    let complete = !has_scripts
+        || (!context.ignore_scripts
+            && decisions
+                .values()
+                .all(|decision| *decision != ApprovalStatus::Pending));
 
     // A fresh store has no `packages/<name>` directory yet, and `fs::rename` needs the
     // destination's parent to exist.
@@ -587,7 +618,8 @@ fn install_package(
             .as_ref()
             .and_then(|license| license.as_str().map(|value| value.to_string())),
         scripts: package_scripts,
-        scripts_run: !has_scripts || scripts_allowed,
+        scripts_run: complete,
+        ran: Some(ran.into_iter().collect()),
         peers: Some(installed_peers),
         installed_at: util::now_secs_string(),
     };
@@ -636,18 +668,138 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
     // than whatever the marker claims, so an edited store copy cannot run as approved.
     // Entries written by older netc versions recover their map here too.
     meta.scripts = scripts::package_scripts(dir)?;
-    if !scripts::install_events(&meta.scripts).is_empty() {
-        scripts::run_install_scripts(
+    if scripts::install_events(&meta.scripts).is_empty() {
+        meta.scripts_run = true;
+        return write_meta(context, dir, meta);
+    }
+    // The tree digest is the last check before running, which is why this happens under the
+    // entry's lock: the cheaper look in `ensure_package` only reads the marker.
+    let snapshot = snapshot(dir, &meta.scripts)?;
+    let decisions = crate::config::package_event_decisions(
+        context,
+        &meta.name,
+        &meta.version,
+        meta.integrity.as_deref(),
+        &meta.scripts,
+        Some(&snapshot.tree),
+    );
+    let done = meta.ran_events(&meta.scripts);
+    let runnable = gated_to_run(&meta.scripts, &decisions, &done);
+    if !runnable.is_empty() {
+        let ran = scripts::run_install_scripts(
             Some(context),
             dir,
             &meta.name,
             &meta.version,
             &meta.scripts,
+            &runnable,
             std::slice::from_ref(&context.bin_dir),
         )?;
+        let mut done = done;
+        done.extend(ran.into_iter().map(|event| event.to_string()));
+        meta.ran = Some(done.into_iter().collect());
     }
-    meta.scripts_run = true;
+    // Every event has now run or been denied; until then the entry stays open, so a later
+    // approval still gets its event.
+    meta.scripts_run = decisions
+        .values()
+        .all(|decision| *decision != ApprovalStatus::Pending);
+    let done = meta.ran_events(&meta.scripts);
+    note_unrun_events(
+        context,
+        &meta.name,
+        &meta.version,
+        meta.integrity.as_deref(),
+        &snapshot,
+        &decisions,
+        &done,
+    );
     write_meta(context, dir, meta)
+}
+
+impl PackageMeta {
+    /// The events this entry has already run. An entry from before events were tracked took
+    /// its whole set when `scripts_run` says the work is done.
+    fn ran_events(&self, scripts: &BTreeMap<String, String>) -> BTreeSet<String> {
+        match &self.ran {
+            Some(ran) => ran.iter().cloned().collect(),
+            None if self.scripts_run => scripts::install_events(scripts)
+                .into_iter()
+                .map(|(event, _)| event.to_string())
+                .collect(),
+            None => BTreeSet::new(),
+        }
+    }
+}
+
+/// The gated events to run now: approved, and not already done.
+fn gated_to_run<'a>(
+    scripts: &'a BTreeMap<String, String>,
+    decisions: &BTreeMap<String, ApprovalStatus>,
+    done: &BTreeSet<String>,
+) -> Vec<(&'static str, &'a str)> {
+    scripts::install_events(scripts)
+        .into_iter()
+        .filter(|(event, _)| {
+            decisions.get(*event) == Some(&ApprovalStatus::Approved) && !done.contains(*event)
+        })
+        .collect()
+}
+
+/// Whether an approved event of this entry has not run yet, judged from the marker alone:
+/// the tree digest, which is the authoritative check, is compared under the entry's lock
+/// right before anything runs.
+fn has_outstanding_events(context: &Context, meta: &PackageMeta) -> bool {
+    if meta.scripts.is_empty() {
+        return !meta.scripts_run;
+    }
+    let decisions = crate::config::package_event_decisions(
+        context,
+        &meta.name,
+        &meta.version,
+        meta.integrity.as_deref(),
+        &meta.scripts,
+        None,
+    );
+    let done = meta.ran_events(&meta.scripts);
+    !gated_to_run(&meta.scripts, &decisions, &done).is_empty()
+}
+
+/// Files anything still undecided for `netc approve-builds`, and says which events will not
+/// run and why. A gate that skips silently leaves nothing to act on.
+fn note_unrun_events(
+    context: &Context,
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+    snapshot: &crate::config::PackageSnapshot,
+    decisions: &BTreeMap<String, ApprovalStatus>,
+    ran: &BTreeSet<String>,
+) {
+    let pending = decisions
+        .values()
+        .any(|decision| *decision == ApprovalStatus::Pending);
+    if pending {
+        if let Err(error) =
+            crate::config::record_pending_approval(context, name, version, integrity, snapshot)
+        {
+            note_unrecorded_approval(&error);
+        }
+    }
+    for (event, _) in scripts::install_events(&snapshot.scripts) {
+        if ran.contains(event) {
+            continue;
+        }
+        if decisions.get(event) == Some(&ApprovalStatus::Denied) {
+            println!(
+                "{} {name}@{version} {event} skipped: you denied it (run `netc approve-builds`)",
+                util::yellow("netc:")
+            );
+        }
+    }
+    if pending {
+        note_skipped_scripts(name, version);
+    }
 }
 
 /// Records a store entry both next to the package and in the `meta` index.
@@ -798,7 +950,7 @@ fn finish_entry(
     let Some(mut meta) = read_entry(&dir.join(MARKER), name, version)? else {
         return Ok(None);
     };
-    if !meta.scripts_run && !context.ignore_scripts {
+    if !context.ignore_scripts && has_outstanding_events(context, &meta) {
         run_scripts_if_needed(context, dir, &mut meta)?;
     }
     Ok(Some(reused(

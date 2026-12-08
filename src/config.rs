@@ -328,6 +328,7 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
                             project: false,
                             scripts: approval.scripts.clone(),
                             tree: String::new(),
+                            events: BTreeMap::new(),
                         },
                     );
                 }
@@ -431,8 +432,65 @@ impl PackageSnapshot {
     }
 }
 
-/// Whether this package version may run its lifecycle scripts. The approval is pinned to
-/// the tarball's integrity, so re-publishing the same version loses it.
+/// The decision that applies to one event: the entry's own status unless the entry names
+/// that event, so a whole-package decision needs no per-event entries at all.
+pub fn event_decision<'a>(entry: &'a ApprovalEntry, event: &str) -> &'a ApprovalStatus {
+    entry.events.get(event).unwrap_or(&entry.status)
+}
+
+/// Whether the entry's recorded bounds still describe the copy in front of the gate: the
+/// same tarball, the same scripts, and — when a tree digest is offered — the same files. A
+/// store entry edited after the decision is not what was approved, even if the tarball's
+/// integrity still matches what the marker claims.
+fn entry_covers(
+    entry: &ApprovalEntry,
+    integrity: Option<&str>,
+    scripts: &BTreeMap<String, String>,
+    tree: Option<&str>,
+) -> bool {
+    if !entry.scripts.is_empty() && entry.scripts != *scripts {
+        return false;
+    }
+    if let Some(tree) = tree {
+        if !entry.tree.is_empty() && entry.tree != tree {
+            return false;
+        }
+    }
+    match integrity {
+        Some(actual) if !entry.integrity.is_empty() => actual == entry.integrity,
+        _ => true,
+    }
+}
+
+/// The decision that applies to each gated event of a package. Every event gets one. When no
+/// entry covers this copy, each is `Pending`: this copy was not decided, whatever was decided
+/// about another tarball. `tree` is `None` when the caller has no digest to compare, which
+/// leaves the tree check to whoever runs the scripts.
+pub fn package_event_decisions(
+    context: &Context,
+    name: &str,
+    version: &str,
+    integrity: Option<&str>,
+    scripts: &BTreeMap<String, String>,
+    tree: Option<&str>,
+) -> BTreeMap<String, ApprovalStatus> {
+    let approvals = load_approvals(context);
+    let entry = approvals.get(&approval_key(name, version));
+    let covers = entry.is_some_and(|entry| entry_covers(entry, integrity, scripts, tree));
+    crate::scripts::gated_map(scripts)
+        .into_keys()
+        .map(|event| {
+            let decision = match entry {
+                Some(entry) if covers => event_decision(entry, &event).clone(),
+                _ => ApprovalStatus::Pending,
+            };
+            (event, decision)
+        })
+        .collect()
+}
+
+/// Whether this package version may run any of its lifecycle scripts. The approval is pinned
+/// to the tarball's integrity, so re-publishing the same version loses it.
 pub fn scripts_approved(
     context: &Context,
     name: &str,
@@ -440,26 +498,27 @@ pub fn scripts_approved(
     integrity: Option<&str>,
     snapshot: &PackageSnapshot,
 ) -> bool {
-    let approvals = load_approvals(context);
-    let Some(entry) = approvals.get(&approval_key(name, version)) else {
-        return false;
-    };
-    if entry.status != ApprovalStatus::Approved {
-        return false;
+    let decisions = package_event_decisions(
+        context,
+        name,
+        version,
+        integrity,
+        &snapshot.scripts,
+        Some(&snapshot.tree),
+    );
+    if decisions.is_empty() {
+        // No gated event to decide: the question is only whether an approved entry covers
+        // this copy, which is what a package with no scripts leaves to check.
+        return load_approvals(context)
+            .get(&approval_key(name, version))
+            .is_some_and(|entry| {
+                entry.status == ApprovalStatus::Approved
+                    && entry_covers(entry, integrity, &snapshot.scripts, Some(&snapshot.tree))
+            });
     }
-    // The decision covers the tarball and the copy it was recorded from. A store entry edited
-    // after that is not what was approved, even if the tarball's integrity still matches what
-    // the marker claims: the scripts that would run and the rest of the tree are both checked.
-    if !entry.scripts.is_empty() && entry.scripts != snapshot.scripts {
-        return false;
-    }
-    if !entry.tree.is_empty() && entry.tree != snapshot.tree {
-        return false;
-    }
-    match integrity {
-        Some(actual) if !entry.integrity.is_empty() => actual == entry.integrity,
-        _ => true,
-    }
+    decisions
+        .values()
+        .any(|decision| *decision == ApprovalStatus::Approved)
 }
 
 /// Files a `Pending` entry for a package whose scripts were skipped, so
@@ -488,6 +547,8 @@ pub fn record_pending_approval(
                     entry.integrity = value.to_string();
                     entry.status = ApprovalStatus::Pending;
                     entry.approved_at = 0;
+                    // Per-event decisions described the bytes that are gone with them.
+                    entry.events.clear();
                     // The bytes changed, not the decision's subject: what was approved for
                     // this version is what the new tarball gets measured against. Only an
                     // entry with no record — filed before scripts were stored — takes the
@@ -516,6 +577,7 @@ pub fn record_pending_approval(
                         // what would run, so it is filed again rather than kept.
                         entry.status = ApprovalStatus::Pending;
                         entry.approved_at = 0;
+                        entry.events.clear();
                     }
                 }
                 None => {}
@@ -530,6 +592,7 @@ pub fn record_pending_approval(
                         project: false,
                         scripts: baseline,
                         tree: snapshot.tree.clone(),
+                        events: BTreeMap::new(),
                     },
                 );
             }
@@ -616,6 +679,7 @@ pub fn record_pending_project(
                 entry.integrity = hash;
                 entry.status = ApprovalStatus::Pending;
                 entry.approved_at = 0;
+                entry.events.clear();
                 Ok(true)
             }
             None => {
@@ -628,6 +692,7 @@ pub fn record_pending_project(
                         project: true,
                         scripts: project_scripts_snapshot(project),
                         tree: String::new(),
+                        events: BTreeMap::new(),
                     },
                 );
                 Ok(true)
@@ -958,6 +1023,87 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn one_event_can_be_approved_while_another_is_denied() {
+        let context = test_context("per-event");
+        let scripts = BTreeMap::from([
+            ("preinstall".to_string(), "echo pre".to_string()),
+            ("postinstall".to_string(), "echo post".to_string()),
+        ]);
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(scripts.clone()),
+        )
+        .unwrap();
+        let mut approvals = load_approvals(&context);
+        let entry = approvals.get_mut("demo@1.0.0").unwrap();
+        entry.status = ApprovalStatus::Approved;
+        entry
+            .events
+            .insert("preinstall".to_string(), ApprovalStatus::Denied);
+        save_approvals(&context, &approvals).unwrap();
+
+        let decisions =
+            package_event_decisions(&context, "demo", "1.0.0", Some("sha512-a"), &scripts, None);
+        assert_eq!(decisions["preinstall"], ApprovalStatus::Denied);
+        assert_eq!(decisions["postinstall"], ApprovalStatus::Approved);
+        assert!(
+            scripts_approved(
+                &context,
+                "demo",
+                "1.0.0",
+                Some("sha512-a"),
+                &PackageSnapshot::scripts_only(scripts.clone())
+            ),
+            "a denied event does not deny the others"
+        );
+
+        // Another tarball was never decided, whatever was decided about this one.
+        let decisions =
+            package_event_decisions(&context, "demo", "1.0.0", Some("sha512-b"), &scripts, None);
+        assert!(decisions
+            .values()
+            .all(|decision| *decision == ApprovalStatus::Pending));
+    }
+
+    #[test]
+    fn edited_scripts_drop_the_per_event_decisions() {
+        let context = test_context("per-event-edited");
+        let before = BTreeMap::from([("install".to_string(), "echo one".to_string())]);
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(before),
+        )
+        .unwrap();
+        let mut approvals = load_approvals(&context);
+        let entry = approvals.get_mut("demo@1.0.0").unwrap();
+        entry.status = ApprovalStatus::Approved;
+        entry
+            .events
+            .insert("install".to_string(), ApprovalStatus::Approved);
+        save_approvals(&context, &approvals).unwrap();
+
+        // The body changed, so the decision was about code that is gone.
+        let after = BTreeMap::from([("install".to_string(), "echo two".to_string())]);
+        record_pending_approval(
+            &context,
+            "demo",
+            "1.0.0",
+            Some("sha512-a"),
+            &PackageSnapshot::scripts_only(after),
+        )
+        .unwrap();
+        let entry = load_approvals(&context).remove("demo@1.0.0").unwrap();
+        assert_eq!(entry.status, ApprovalStatus::Pending);
+        assert!(entry.events.is_empty());
     }
 
     fn decide(context: &Context, key: &str, status: ApprovalStatus) {
@@ -1636,6 +1782,11 @@ pub struct ApprovalEntry {
     /// packages recorded before trees were hashed.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub tree: String,
+    /// Decisions for single events that differ from `status`, so `postinstall` can be
+    /// approved while `preinstall` is refused. An event not named here follows `status`,
+    /// which is why an entry written before this field means exactly what it always meant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub events: BTreeMap<String, ApprovalStatus>,
 }
 
 /// Package approval status.

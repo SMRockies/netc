@@ -120,23 +120,24 @@ fn check_status(
     }
 }
 
-/// Runs `preinstall`, `install` and `postinstall` from a package's `scripts` map.
-/// Returns how many events actually ran.
+/// Runs the given events, in the order the caller lists them, from the package's `scripts`
+/// map. Returns the events that ran, so a caller can record which ones are done.
 pub fn run_install_scripts(
     context: Option<&crate::config::Context>,
     dir: &Path,
     name: &str,
     version: &str,
     scripts: &BTreeMap<String, String>,
+    events: &[(&'static str, &str)],
     extra_bins: &[PathBuf],
-) -> Result<usize> {
+) -> Result<Vec<&'static str>> {
     let key = format!("{name}@{version}");
-    let mut ran = 0;
-    for (event, script) in install_events(scripts) {
+    let mut ran = Vec::new();
+    for (event, script) in events {
         let status = run_event(dir, name, version, event, script, extra_bins)?;
         record(context, &key, event, scripts, &status);
         check_status(name, version, event, &status)?;
-        ran += 1;
+        ran.push(*event);
     }
     Ok(ran)
 }
@@ -283,8 +284,9 @@ mod tests {
     fn runs_script_inside_package_dir() {
         let dir = temp_dir("run");
         let scripts = script("postinstall", "echo ok > out.txt");
-        let ran = run_install_scripts(None, &dir, "demo", "1.0.0", &scripts, &[]).unwrap();
-        assert_eq!(ran, 1);
+        let events = install_events(&scripts);
+        let ran = run_install_scripts(None, &dir, "demo", "1.0.0", &scripts, &events, &[]).unwrap();
+        assert_eq!(ran, vec!["postinstall"]);
         let out = fs::read_to_string(dir.join("out.txt")).unwrap();
         assert_eq!(out.trim(), "ok");
         let _ = util::remove_path(&dir);
@@ -299,7 +301,8 @@ mod tests {
             "echo \"$npm_lifecycle_event $npm_package_name@$npm_package_version\" > env.txt"
         };
         let scripts = script("postinstall", body);
-        run_install_scripts(None, &dir, "demo", "1.0.0", &scripts, &[]).unwrap();
+        let events = install_events(&scripts);
+        run_install_scripts(None, &dir, "demo", "1.0.0", &scripts, &events, &[]).unwrap();
         let out = fs::read_to_string(dir.join("env.txt")).unwrap();
         assert_eq!(out.trim(), "postinstall demo@1.0.0");
         let _ = util::remove_path(&dir);
@@ -309,7 +312,9 @@ mod tests {
     fn failing_script_names_the_package_and_event() {
         let dir = temp_dir("fail");
         let scripts = script("install", "exit 3");
-        let error = run_install_scripts(None, &dir, "broken", "2.0.0", &scripts, &[]).unwrap_err();
+        let events = install_events(&scripts);
+        let error =
+            run_install_scripts(None, &dir, "broken", "2.0.0", &scripts, &events, &[]).unwrap_err();
         let text = error.to_string();
         assert!(text.contains("broken@2.0.0"), "{text}");
         assert!(text.contains("install"), "{text}");

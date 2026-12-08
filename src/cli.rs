@@ -1239,6 +1239,7 @@ mod tests {
             project,
             scripts: Default::default(),
             tree: String::new(),
+            events: Default::default(),
         }
     }
 
