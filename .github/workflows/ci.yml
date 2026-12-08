@@ -108,6 +108,13 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+          # Both Mac architectures: an arm64 binary does not run on an Intel Mac, so one
+          # is not enough to spare Mac users a source build. The runner is arm64, which
+          # cross-compiles the Intel target with the same SDK.
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
     steps:
       - uses: actions/checkout@v5
 
@@ -116,6 +123,11 @@ jobs:
         run: |
           rustup install --profile minimal
           rustup show active-toolchain
+
+      # A no-op when the runner already has the target, which is the common case.
+      - name: Add the target
+        shell: bash
+        run: rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
 

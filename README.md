@@ -64,10 +64,14 @@ the archive for your machine, and put its version in place of `<version>` below:
 | --- | --- |
 | `netc-<version>-x86_64-unknown-linux-gnu.tar.gz` | 64-bit Linux |
 | `netc-<version>-x86_64-pc-windows-msvc.tar.gz` | 64-bit Windows |
+| `netc-<version>-aarch64-apple-darwin.tar.gz` | Mac with Apple silicon (M1 and later) |
+| `netc-<version>-x86_64-apple-darwin.tar.gz` | Mac with an Intel processor |
 
 Each archive holds the binary, plus `README.md`, `CHANGELOG.md` and `LICENSE`. Each has a
-`.sha256` file next to it with the same name. Check that file before you run the binary,
-so a damaged or swapped download is caught first.
+`.sha256` file next to it with the same name. The hash in that file must match the one your
+machine computes. Check it before the first run, so a damaged or swapped download is caught
+first; if it differs, do not run the binary, download again, and open an issue if it still
+differs.
 
 Linux:
 
@@ -78,6 +82,18 @@ $ tar -xzf netc-<version>-x86_64-unknown-linux-gnu.tar.gz
 $ ./netc-<version>-x86_64-unknown-linux-gnu/netc doctor
 ```
 
+macOS:
+
+```console
+$ shasum -a 256 -c netc-<version>-aarch64-apple-darwin.tar.gz.sha256
+netc-<version>-aarch64-apple-darwin.tar.gz: OK
+$ tar -xzf netc-<version>-aarch64-apple-darwin.tar.gz
+$ ./netc-<version>-aarch64-apple-darwin/netc doctor
+```
+
+Use the `x86_64-apple-darwin` archive on an Intel Mac. `shasum` ships with macOS;
+`sha256sum` does not, so use `shasum -a 256` there.
+
 Windows, in PowerShell:
 
 ```console
@@ -87,9 +103,7 @@ Windows, in PowerShell:
 > .\netc-<version>-x86_64-pc-windows-msvc\netc.exe doctor
 ```
 
-The two hashes must be the same. `certutil -hashfile <file> SHA256` prints the same hash
-without PowerShell. If the hashes differ, do not run the binary: download the archive
-again, and tell us on the issue tracker if it still differs.
+`certutil -hashfile <file> SHA256` prints the same hash without PowerShell.
 
 ## Commands
 
