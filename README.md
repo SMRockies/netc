@@ -54,6 +54,43 @@ C:\Users\<you>\AppData\Local\netc\bin
 
 `netc doctor` prints the exact directory and whether it is already on `PATH`.
 
+## Download a release
+
+Tagged versions are released with a binary, so you do not have to build from source. The
+files are on the releases page: <https://github.com/SMRockies/netc/releases/latest>. Take
+the archive for your machine, and put its version in place of `<version>` below:
+
+| File | Machine |
+| --- | --- |
+| `netc-<version>-x86_64-unknown-linux-gnu.tar.gz` | 64-bit Linux |
+| `netc-<version>-x86_64-pc-windows-msvc.tar.gz` | 64-bit Windows |
+
+Each archive holds the binary, plus `README.md`, `CHANGELOG.md` and `LICENSE`. Each has a
+`.sha256` file next to it with the same name. Check that file before you run the binary,
+so a damaged or swapped download is caught first.
+
+Linux:
+
+```console
+$ sha256sum -c netc-<version>-x86_64-unknown-linux-gnu.tar.gz.sha256
+netc-<version>-x86_64-unknown-linux-gnu.tar.gz: OK
+$ tar -xzf netc-<version>-x86_64-unknown-linux-gnu.tar.gz
+$ ./netc-<version>-x86_64-unknown-linux-gnu/netc doctor
+```
+
+Windows, in PowerShell:
+
+```console
+> Get-Content .\netc-<version>-x86_64-pc-windows-msvc.tar.gz.sha256
+> Get-FileHash .\netc-<version>-x86_64-pc-windows-msvc.tar.gz -Algorithm SHA256
+> tar -xzf .\netc-<version>-x86_64-pc-windows-msvc.tar.gz
+> .\netc-<version>-x86_64-pc-windows-msvc\netc.exe doctor
+```
+
+The two hashes must be the same. `certutil -hashfile <file> SHA256` prints the same hash
+without PowerShell. If the hashes differ, do not run the binary: download the archive
+again, and tell us on the issue tracker if it still differs.
+
 ## Commands
 
 | Command | What it does |
