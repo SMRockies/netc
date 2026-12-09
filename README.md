@@ -260,9 +260,11 @@ lookup, so a hand-typed `C:/work/app` finds the entry recorded under `\\?\C:\wor
 package the lockfile pins, with the tarball integrity, the scripts that were seen, and any
 per-event decision. Commit
 it like any other file, and the decisions travel with the repository — `netc install` adopts
-them on a machine that has not decided anything yet, so a teammate and a CI runner start from
-what the project already reviewed, and `--check` passes there without anyone approving by
-hand. A decision made on the machine wins over the file: it cannot lift a local denial, and an
+them on a machine that has not decided anything yet, for the packages the project's lockfile
+pins and no others, so a teammate and a CI runner start from what the project already
+reviewed, and `--check` passes there without anyone approving by hand. A key outside the
+lockfile is ignored: approvals are per device, so one repository must not approve a package
+that another project installs. A decision made on the machine wins over the file: it cannot lift a local denial, and an
 entry without an integrity in it is ignored rather than trusted. Keys are sorted, so a review
 sees only the approvals that actually moved, and `netc install` warns when the file no longer
 matches what this machine has approved — that is when `export` needs running again.
@@ -292,7 +294,9 @@ first install of a tree with several builds takes one command instead of a numbe
 entry that was already decided is left alone.
 
 `netc approve-builds --expire <days>` files every approval older than that many days back to
-pending, and says on stderr how many it moved. The packages keep working, but their lifecycle
+pending, and says on stderr how many it moved. It runs before the listing is read, so
+`--expire 30 --check` fails while an entry it just filed back is pending, and
+`--json --expire` prints the entries as they are after the expiry. The packages keep working, but their lifecycle
 scripts stay skipped until someone decides again, so an old decision does not stay trusted
 for ever. An entry with no recorded date is left alone, and `--check` fails until the entries
 are decided again.

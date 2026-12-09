@@ -339,9 +339,22 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
     }
     let file = util::read_json_opt::<ProjectApprovals>(&path)?
         .ok_or_else(|| anyhow!("{} is empty", path.display()))?;
+    // A file speaks for the packages this project installs and nothing else. Approvals are
+    // per device, so a key outside the lockfile would approve a package that every other
+    // project on this machine would then run without a decision of its own.
+    let pinned: std::collections::BTreeSet<String> = match crate::manifest::load_lock(project_root)?
+    {
+        Some(lock) => lock.packages.keys().cloned().collect(),
+        // Without a lockfile the file cannot say what this project pins, so nothing is
+        // adopted: the gate stays closed, which is the safe direction.
+        None => std::collections::BTreeSet::new(),
+    };
     let mut adopted = 0;
     update_approvals(context, |approvals| {
         for (key, approval) in &file.approvals {
+            if !pinned.contains(key) {
+                continue;
+            }
             // Without a pin the entry would cover whatever that version serves next, which is
             // the one thing an approval must not do.
             if approval.integrity.trim().is_empty() {
@@ -1500,11 +1513,62 @@ mod tests {
         assert_eq!(entry.scripts["postinstall"], "echo one");
     }
 
+    /// A lockfile that pins `demo@1.0.0`, as `netc install` would write it.
+    fn pin_demo(project: &Path) {
+        let lock = serde_json::json!({
+            "lockfileVersion": 1,
+            "storeVersion": "v1",
+            "importers": { ".": { "dependencies": { "demo": "1.0.0" } } },
+            "packages": {
+                "demo@1.0.0": { "name": "demo", "version": "1.0.0", "dependencies": {} }
+            }
+        });
+        util::write_json(&crate::manifest::lock_path(project), &lock).unwrap();
+    }
+
+    #[test]
+    fn a_file_cannot_approve_a_package_the_project_does_not_pin() {
+        let context = test_context("project-file-scope");
+        let project = context.home.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        pin_demo(&project);
+        let file = ProjectApprovals {
+            version: 1,
+            approvals: BTreeMap::from([
+                (
+                    "demo@1.0.0".to_string(),
+                    ProjectApproval {
+                        integrity: "sha512-a".to_string(),
+                        ..ProjectApproval::default()
+                    },
+                ),
+                (
+                    "other@1.0.0".to_string(),
+                    ProjectApproval {
+                        integrity: "sha512-b".to_string(),
+                        ..ProjectApproval::default()
+                    },
+                ),
+            ]),
+            ..ProjectApprovals::default()
+        };
+        util::write_json(&project_approvals_path(&project), &file).unwrap();
+
+        assert_eq!(apply_project_approvals(&context, &project).unwrap(), 1);
+        let approvals = load_approvals(&context);
+        assert!(approvals.contains_key("demo@1.0.0"));
+        assert!(
+            !approvals.contains_key("other@1.0.0"),
+            "a key the lockfile does not pin is not adopted: {approvals:?}"
+        );
+    }
+
     #[test]
     fn a_project_file_decides_only_what_this_machine_has_not() {
         let context = test_context("project-file");
         let project = context.home.join("project");
         std::fs::create_dir_all(&project).unwrap();
+        pin_demo(&project);
         let file = ProjectApprovals {
             version: 1,
             approvals: BTreeMap::from([(

@@ -844,6 +844,40 @@ fn current_project_root() -> Option<std::path::PathBuf> {
     root.join("netc.json").is_file().then_some(root)
 }
 
+/// Files approvals older than `days` back to pending, under the lock every other decision
+/// takes, and says how many it moved. Its per-event decisions go too, so an event approved
+/// earlier cannot keep running while the entry reads as pending.
+fn expire_approvals(context: &Context, days: i64) -> Result<usize> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64 / 1000)
+        .unwrap_or(0);
+    let cutoff = now - (days * 86400);
+    let mut expired = 0;
+    crate::config::update_approvals(context, |approvals| {
+        for entry in approvals.values_mut() {
+            if entry.status == crate::config::ApprovalStatus::Approved
+                && entry.approved_at > 0
+                && entry.approved_at < cutoff
+            {
+                entry.status = crate::config::ApprovalStatus::Pending;
+                entry.approved_at = 0;
+                entry.events.clear();
+                expired += 1;
+            }
+        }
+        Ok(expired > 0)
+    })?;
+    if expired > 0 {
+        eprintln!(
+            "{} expired {} approval(s) back to pending",
+            util::yellow("netc:"),
+            expired
+        );
+    }
+    Ok(expired)
+}
+
 /// Compares the committed file with this machine's decisions without writing: CI hears about
 /// an approval that was made here and never committed, and a reviewer hears what the file
 /// carries that the machine no longer does.
@@ -911,6 +945,17 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
     let entries = listed_entries(&approvals);
 
     if params.is_empty() {
+        // `--expire` runs before anything is read, so the rows and the count are the ones
+        // after it: a check must not pass while an entry it just filed back is pending.
+        let refreshed;
+        let approvals = if let Some(days) = flags.expire {
+            expire_approvals(context, days)?;
+            refreshed = crate::config::load_approvals_or_error(context)?;
+            &refreshed
+        } else {
+            &approvals
+        };
+        let entries = listed_entries(approvals);
         // `--check` is the same view CI needs, with the pending count as an exit status.
         let pending_only = flags.pending || flags.check;
         let rows = listing_rows(&entries, pending_only);
@@ -959,39 +1004,6 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 entry,
                 pinned.contains(*key) && !direct.contains(*key),
             );
-        }
-        if let Some(days) = flags.expire {
-            let now_secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|duration| duration.as_millis() as i64 / 1000)
-                .unwrap();
-            let cutoff = now_secs - (days * 86400);
-            let mut expired = 0;
-            // The same locked read-modify-write every other decision uses: a concurrent
-            // install filing an entry must not be lost by this write, nor this one by its.
-            crate::config::update_approvals(context, |approvals| {
-                for entry in approvals.values_mut() {
-                    if entry.status == crate::config::ApprovalStatus::Approved
-                        && entry.approved_at > 0
-                        && entry.approved_at < cutoff
-                    {
-                        entry.status = crate::config::ApprovalStatus::Pending;
-                        entry.approved_at = 0;
-                        // The per-event decisions go too: an event approved earlier would
-                        // otherwise keep running while the entry reads as pending.
-                        entry.events.clear();
-                        expired += 1;
-                    }
-                }
-                Ok(expired > 0)
-            })?;
-            if expired > 0 {
-                eprintln!(
-                    "{} expired {} approval(s) back to pending",
-                    util::yellow("netc:"),
-                    expired
-                );
-            }
         }
         if flags.check {
             eprintln!(

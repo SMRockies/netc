@@ -18,7 +18,9 @@
 - **Share a project's own decisions.** `netc.approvals.json` now carries a decision about
   the project's `preinstall`/`postinstall` under `name@version`, tied to the scripts
   fingerprint, so a clone or CI checkout starts from the repository's decision. A decision
-  made on the device still wins, and edited scripts need a new one.
+  made on the device still wins, and edited scripts need a new one. Only packages the
+  project's lockfile pins are adopted, so a file cannot approve a package another project
+  installs.
 - **Decide everything pending at once.** `netc approve-builds approve --all` and
   `deny --all` cover every pending entry, so a first install of a real tree takes one
   command.
@@ -37,7 +39,9 @@
   older than that many days back to pending, and says how many it moved. The per-event
   decisions go with it, so an event approved earlier cannot keep running while the entry
   reads as pending. The scripts of those packages stay skipped until someone decides
-  again, so `--check` fails until then.
+  again, so `--check` fails until then. Expiring happens before the listing is read, so
+  `--expire 30 --check` cannot pass while an entry it just filed back is pending, and
+  `--json --expire` expires too.
 
 ## 0.3.0 — 2026-12-08
 
