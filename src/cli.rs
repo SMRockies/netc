@@ -29,6 +29,7 @@ struct Flags {
     check: bool,
     stale: bool,
     json: bool,
+    expire: Option<i64>,
     /// Events named by `--event`, in the order given, so one event can be decided alone.
     events: Vec<String>,
     home: Option<PathBuf>,
@@ -58,6 +59,15 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--pending" => flags.pending = true,
             "--check" => flags.check = true,
             "--json" => flags.json = true,
+            "--expire" => {
+                index += 1;
+                let value = args
+                    .get(index)
+                    .with_context(|| "--expire needs a value in days")?
+                    .parse::<i64>()
+                    .with_context(|| "--expire value must be a number")?;
+                flags.expire = Some(value);
+            },
             "--stale" => flags.stale = true,
             "--event" => {
                 index += 1;
@@ -868,6 +878,30 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 .collect();
             println!("{}", serde_json::to_string(&items).unwrap());
             return Ok(0);
+        }
+        if let Some(days) = flags.expire {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64 / 1000)
+                .unwrap();
+            let cutoff_i64 = now_secs - (days * 86400);
+            let mut changed = 0;
+            let mut approvals = crate::config::load_approvals_or_error(context)?;
+            for entry in approvals.values_mut() {
+                if entry.status == crate::config::ApprovalStatus::Approved && entry.approved_at > 0 && entry.approved_at < cutoff_i64 {
+                    entry.status = crate::config::ApprovalStatus::Pending;
+                    entry.approved_at = 0;
+                    changed += 1;
+                }
+            }
+            if changed > 0 {
+                crate::config::save_approvals(context, &approvals)?;
+                eprintln!(
+                    "{} expired {} approval(s) back to pending",
+                    util::yellow("netc:"),
+                    changed
+                );
+            }
         }
         if flags.check {
             eprintln!(
