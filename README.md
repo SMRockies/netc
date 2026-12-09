@@ -122,7 +122,7 @@ Windows, in PowerShell:
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries, `verify` reports entries that changed since their decision |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve` and `deny` take `--event <name>` to decide one lifecycle event; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit; `log` lists what has actually run; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve` and `deny` take `--event <name>` to decide one lifecycle event; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit, and `export --check` exits non-zero when that file and this machine disagree; `approve --all` and `deny --all` decide every pending entry at once; `log` lists what has actually run, and `log --prune` keeps only the newest 200 runs; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -203,6 +203,12 @@ netc approve-builds show 2                 # print the scripts entry 2 would run
 netc approve-builds --check                # exit non-zero while anything is pending
 netc approve-builds approve 2 --event postinstall   # decide one event, not the whole entry
 netc approve-builds deny 2 --event preinstall       # run the build, refuse the extra step
+netc approve-builds approve --all          # approve every pending entry at once
+netc approve-builds deny --all             # refuse every pending entry at once
+netc approve-builds export                 # write netc.approvals.json for the project to commit
+netc approve-builds export --check         # exit non-zero when that file is out of date (CI)
+netc approve-builds log                    # show what has actually run, newest last
+netc approve-builds log --prune            # keep only the newest 200 runs
 netc approve-builds forget --stale         # drop approvals nothing refers to any more
 ```
 
@@ -257,6 +263,11 @@ entry without an integrity in it is ignored rather than trusted. Keys are sorted
 sees only the approvals that actually moved, and `netc install` warns when the file no longer
 matches what this machine has approved — that is when `export` needs running again.
 
+`netc approve-builds export --check` answers that question for CI: it compares the committed
+file with this machine and exits non-zero when they differ, naming each entry that is missing
+from the file or that the file carries but this machine no longer decides. It writes nothing,
+so a CI step can gate on it before an install.
+
 That is the part worth being careful about: a committed file makes a build run without anyone
 at the keyboard agreeing to it. Treat it like any other code that runs on your machine — read
 it in review — and know that installing in a repository that commits one runs the builds it
@@ -268,7 +279,13 @@ lifecycle event, oldest last, with its key (`name@version`, or the project path)
 whether it succeeded and with what exit code, and a digest of the scripts it ran. Every event
 netc runs appends a line to `executions.log` in the netc home — appended, never rewritten, and
 written even when the event fails, so the log answers "did this build run here" rather than
-"may it". The last 50 lines are shown; the rest stay in the file.
+"may it". A failed run keeps the last five lines it wrote, indented under its own line, so
+the log says why it stopped. The last 50 lines are shown; the rest stay in the file, and
+`netc approve-builds log --prune` keeps only the newest 200 runs.
+
+`netc approve-builds approve --all` and `deny --all` decide every pending entry at once, so a
+first install of a tree with several builds takes one command instead of a number each. An
+entry that was already decided is left alone.
 
 `netc approve-builds --check` prints the pending rows and exits 1, so a CI step can refuse a
 build that would otherwise skip scripts silently. It reads the same file every other command

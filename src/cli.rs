@@ -1365,13 +1365,16 @@ fn command_doctor(context: &Context) -> Result<u8> {
             if let Some(root) = current_project_root() {
                 match crate::config::project_approvals_differences(context, &root) {
                     Ok((missing, extra)) if missing.is_empty() && extra.is_empty() => {}
-                    Ok((missing, extra)) => println!(
-                        "{:<14} {} is out of date for {} entr(ies); run `netc approve-builds \
-                         export`",
-                        "approvals file",
-                        crate::config::PROJECT_APPROVALS,
-                        missing.len() + extra.len()
-                    ),
+                    Ok((missing, extra)) => {
+                        let behind = missing.len() + extra.len();
+                        let word = if behind == 1 { "entry" } else { "entries" };
+                        println!(
+                            "{:<14} {} is out of date for {behind} {word}; run `netc \
+                             approve-builds export`",
+                            "approvals file",
+                            crate::config::PROJECT_APPROVALS
+                        );
+                    }
                     Err(error) => println!("{:<14} {error}", "approvals file"),
                 }
             }
@@ -1561,8 +1564,11 @@ MACHINE COMMANDS
   netc approve-builds [--pending] list and approve/deny lifecycle scripts
   netc approve-builds show <n>    print the scripts an entry would run, and each event's decision
   netc approve-builds approve <n> --event preinstall   decide one event, not the whole entry
+  netc approve-builds approve --all   approve every pending entry at once (`deny --all` refuses)
   netc approve-builds export      write netc.approvals.json, so CI and teammates share decisions
+  netc approve-builds export --check  exit non-zero when netc.approvals.json is out of date
   netc approve-builds log         show what lifecycle scripts have actually run
+  netc approve-builds log --prune  keep only the newest 200 runs in the log
   netc approve-builds forget <n>  drop an entry nothing refers to any more
   netc approve-builds forget --stale  drop every entry nothing refers to
   netc doctor                     diagnose the store, links and PATH
@@ -1575,7 +1581,10 @@ OPTIONS
       --ignore-scripts  skip preinstall/install/postinstall scripts
       --require-approvals  fail an install when a lifecycle event was skipped (CI)
       --pending    with approve-builds, list only entries awaiting a decision
-      --check      with approve-builds, exit non-zero while anything is pending (CI)
+      --check      with approve-builds, exit non-zero while anything is pending (CI); with
+                   export, when netc.approvals.json differs from this machine
+      --all        with approve-builds approve/deny, decide every pending entry
+      --prune      with approve-builds log, keep only the newest 200 runs
       --stale      with approve-builds forget, drop every entry nothing refers to
       --event <n>  with approve-builds approve/deny, decide one event (repeatable)
   -f, --force      re-download and re-extract
