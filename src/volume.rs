@@ -14,9 +14,10 @@ use std::path::PathBuf;
 /// A drive that holds a path: its identity, and whether it is removable media.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    /// Stable for one device: the volume serial on Windows, the filesystem UUID on Linux and
-    /// macOS, the device number where no UUID is kept. Two drives never share it, and a
-    /// reformat can change it, which only makes a decision stale.
+    /// Stable for one device: the volume serial on Windows, the hardware serial on Linux, the
+    /// volume UUID on macOS, and a filesystem UUID or device number where nothing better is
+    /// kept. Two drives never share it unless one was cloned from the other, and a reformat
+    /// can change it, which only makes a decision stale.
     pub id: String,
     /// True for a USB stick or another removable disk.
     pub removable: bool,
@@ -118,14 +119,77 @@ fn platform(path: &Path) -> Option<(String, bool)> {
     Some((filesystem_id(device), removable_for(path, device)))
 }
 
-/// The filesystem UUID where the system keeps one, and the device number where it does not.
-/// A UUID is the same across remounts and across machines, so the same stick keeps its
-/// identity; a device number can change after a remount.
+/// The best name the system keeps for a device: the hardware serial, then the filesystem
+/// UUID, then the device number. A serial is first because two sticks cloned from one image
+/// share a filesystem UUID, and the serial written into the hardware is the only thing that
+/// tells them apart.
 #[cfg(target_os = "linux")]
 fn filesystem_id(device: u64) -> String {
-    uuid_of_device(device)
-        .map(|uuid| format!("uuid:{uuid}"))
+    hardware_id(device)
+        .or_else(|| uuid_of_device(device).map(|uuid| format!("uuid:{uuid}")))
         .unwrap_or_else(|| format!("{device:x}"))
+}
+
+/// The hardware serial of the disk that holds this device, from `/dev/disk/by-id`, which udev
+/// keeps. `None` when the system keeps no such link or the maker wrote no serial.
+#[cfg(target_os = "linux")]
+fn hardware_id(device: u64) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    // The links name the whole disk, so a partition has to be mapped to it first.
+    let disk = disk_device(device)?;
+    let entries = std::fs::read_dir("/dev/disk/by-id").ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // A partition link ends in `-partN`, and a `wwn-` link names the disk's world-wide
+        // number, which a cloned image can copy as well.
+        if name.contains("-part") || name.starts_with("wwn-") {
+            continue;
+        }
+        let same = std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.rdev() == disk);
+        if same {
+            return Some(format!("id:{name}"));
+        }
+    }
+    None
+}
+
+/// The device number of the whole disk that holds `device`: the number itself for a disk, and
+/// the parent disk for a partition.
+#[cfg(target_os = "linux")]
+fn disk_device(device: u64) -> Option<u64> {
+    let (major, minor) = major_minor(device);
+    let block = std::fs::canonicalize(format!("/sys/dev/block/{major}:{minor}")).ok()?;
+    if !block.join("partition").exists() {
+        return Some(device);
+    }
+    // `.../block/sda/sda1` is a partition, so the disk is the directory above it.
+    let parent = block.parent()?;
+    let name = parent.file_name()?.to_string_lossy().to_string();
+    let text = std::fs::read_to_string(format!("/sys/class/block/{name}/dev")).ok()?;
+    device_number(text.trim())
+}
+
+/// The major and minor numbers of a device number, in the form Linux uses.
+#[cfg(target_os = "linux")]
+fn major_minor(device: u64) -> (u64, u64) {
+    let major = ((device >> 8) & 0xfff) | ((device >> 32) & !0xfff);
+    let minor = (device & 0xff) | ((device >> 12) & !0xff);
+    (major, minor)
+}
+
+/// The device number for a `major:minor` pair, as `/sys/.../dev` writes it.
+#[cfg(target_os = "linux")]
+fn device_number(text: &str) -> Option<u64> {
+    let (major, minor) = text.split_once(':')?;
+    let major: u64 = major.trim().parse().ok()?;
+    let minor: u64 = minor.trim().parse().ok()?;
+    Some(
+        ((major & 0xfff) << 8)
+            | (minor & 0xff)
+            | ((major & !0xfff) << 32)
+            | ((minor & !0xff) << 12),
+    )
 }
 
 /// The filesystem UUID of the block device with this number, from `/dev/disk/by-uuid`, which
@@ -159,8 +223,7 @@ fn filesystem_id(device: u64) -> String {
 /// that is not a block device (a tmpfs, for example) is not removable.
 #[cfg(target_os = "linux")]
 fn removable_for(_path: &Path, dev: u64) -> bool {
-    let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
-    let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
+    let (major, minor) = major_minor(dev);
     std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/removable"))
         .is_ok_and(|text| text.trim() == "1")
 }
@@ -249,6 +312,18 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{plist_flag, plist_string, removable_of};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_device_number_round_trips_through_its_major_and_minor() {
+        use super::{device_number, major_minor};
+
+        for (major, minor) in [(8u64, 0u64), (8, 17), (259, 5), (0, 0)] {
+            let device = device_number(&format!("{major}:{minor}")).expect("a device number");
+            assert_eq!(major_minor(device), (major, minor));
+        }
+        assert_eq!(device_number("not a device"), None);
+    }
 
     const STICK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Ejectable</key>\n\t<true/>\n\t<key>RemovableMedia</key>\n\t<true/>\n\t<key>VolumeUUID</key>\n\t<string>1A2B-3C4D</string>\n</dict>\n</plist>";
 

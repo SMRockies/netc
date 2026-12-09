@@ -283,9 +283,20 @@ project's own scripts are different: they run from the stick, with your permissi
 
 * A project's script approval is bound to the drive it was decided on, not only to the path.
   Another stick mounted at `E:` does not inherit the decision, and its scripts stay skipped
-  until you approve them on that drive. The drive is named by its volume serial on Windows and
-  its filesystem UUID on Linux and macOS, so the same stick keeps its approval when it is
-  mounted again. A drive that cannot be read matches nothing: its scripts stay skipped,
+  until you approve them on that drive. The same stick keeps its approval when it is mounted
+  again, because the drive is named like this:
+
+  | system | the name of a drive |
+  | --- | --- |
+  | Windows | the volume serial number |
+  | Linux | the disk's hardware serial from `/dev/disk/by-id`, then the filesystem UUID from `/dev/disk/by-uuid`, then the device number |
+  | macOS | the volume UUID |
+
+  Linux tries the serial first because two sticks written from one image share a filesystem
+  UUID; the serial is burned into the hardware, so it tells them apart. When the system keeps
+  none of these names, the device number is used.
+
+  A drive that cannot be read matches nothing: its scripts stay skipped,
   `approve-builds --check` fails, and `approve` refuses until the drive can be read. An
   approval recorded before netc 0.4.0 carries no drive and no longer counts, so those projects
   ask once more.
