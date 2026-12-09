@@ -40,18 +40,18 @@ jobs:
         run: cargo test --locked
 
       # A throwaway home keeps this clear of any real store, so nothing it records outlives
-      # the job; `install` is what files an approval at all, so it runs first.
-      - name: Pending approvals
+      # the job: the install cannot be approved here, so a netc.json script nothing decided
+      # fails it. One command covers both the install and the gate, so the two cannot drift.
+      - name: Install with approvals enforced
         shell: bash
         run: |
           home="$(mktemp -d)"
           export NETC_HOME="$home"
           # On Windows the CLI is a native binary: an MSYS path such as /tmp/x would resolve
-          # against the current drive, i.e. a shared C:\tmp, so pass the real path on disk.
+          # against the current drive, i.e. a shared C:	mp, so pass the real path on disk.
           if command -v cygpath >/dev/null 2>&1; then NETC_HOME="$(cygpath -w "$home")"; fi
           trap 'rm -rf "$home"' EXIT
-          cargo run --quiet -- install
-          if ! cargo run --quiet -- approve-builds --check; then
+          if ! cargo run --quiet -- install --require-approvals; then
             echo "::error::netc.json declares a lifecycle script that nothing approved, and this job's NETC_HOME is a throwaway, so it cannot be approved here: delete the script from netc.json."
             exit 1
           fi
