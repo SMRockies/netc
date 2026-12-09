@@ -125,9 +125,18 @@ fn platform(path: &Path) -> Option<(String, bool)> {
 /// tells them apart.
 #[cfg(target_os = "linux")]
 fn filesystem_id(device: u64) -> String {
-    hardware_id(device)
-        .or_else(|| uuid_of_device(device).map(|uuid| format!("uuid:{uuid}")))
-        .unwrap_or_else(|| format!("{device:x}"))
+    name_of_drive(hardware_id(device), uuid_of_device(device), device)
+}
+
+/// The name of a drive from what the system offers, in order of trust: the hardware serial,
+/// then the filesystem UUID, then the device number as written in hexadecimal.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn name_of_drive(serial: Option<String>, uuid: Option<String>, device: u64) -> String {
+    match (serial, uuid) {
+        (Some(serial), _) => format!("id:{serial}"),
+        (None, Some(uuid)) => format!("uuid:{uuid}"),
+        (None, None) => format!("{device:x}"),
+    }
 }
 
 /// The hardware serial of the disk that holds this device, from `/dev/disk/by-id`, which udev
@@ -139,19 +148,28 @@ fn hardware_id(device: u64) -> Option<String> {
     // The links name the whole disk, so a partition has to be mapped to it first.
     let disk = disk_device(device)?;
     let entries = std::fs::read_dir("/dev/disk/by-id").ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        // A partition link ends in `-partN`, and a `wwn-` link names the disk's world-wide
-        // number, which a cloned image can copy as well.
-        if name.contains("-part") || name.starts_with("wwn-") {
-            continue;
-        }
-        let same = std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.rdev() == disk);
-        if same {
-            return Some(format!("id:{name}"));
-        }
-    }
-    None
+    let names: Vec<String> = entries
+        .flatten()
+        .filter(|entry| {
+            std::fs::metadata(entry.path()).is_ok_and(|metadata| metadata.rdev() == disk)
+        })
+        .map(|entry| entry.file_name().to_string_lossy().to_string())
+        .collect();
+    serial_choice(names.iter().map(String::as_str))
+}
+
+/// The serial name a disk is filed under, out of the `by-id` names that point at it. A
+/// partition link ends in `-partN`, and a `wwn-` link names the disk's world-wide number,
+/// which a cloned image copies as well, so neither names this disk. Of the rest the first in
+/// sorted order wins: the directory order is not fixed, and a drive must keep one name.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn serial_choice<'a>(names: impl IntoIterator<Item = &'a str>) -> Option<String> {
+    let mut names: Vec<&str> = names
+        .into_iter()
+        .filter(|name| !name.is_empty() && !name.contains("-part") && !name.starts_with("wwn-"))
+        .collect();
+    names.sort_unstable();
+    names.first().map(|name| name.to_string())
 }
 
 /// The device number of the whole disk that holds `device`: the number itself for a disk, and
@@ -311,7 +329,36 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{plist_flag, plist_string, removable_of};
+    use super::{name_of_drive, plist_flag, plist_string, removable_of, serial_choice};
+
+    #[test]
+    fn a_drive_is_named_by_its_serial_then_its_uuid_then_its_number() {
+        assert_eq!(
+            name_of_drive(
+                Some("usb-stick".to_string()),
+                Some("1a2b".to_string()),
+                0x800
+            ),
+            "id:usb-stick"
+        );
+        assert_eq!(
+            name_of_drive(None, Some("1a2b".to_string()), 0x800),
+            "uuid:1a2b"
+        );
+        assert_eq!(name_of_drive(None, None, 0x800), "800");
+    }
+
+    #[test]
+    fn the_serial_is_the_first_by_id_name_in_sorted_order() {
+        assert_eq!(serial_choice(["usb-b", "usb-a"]), Some("usb-a".to_string()));
+        assert_eq!(serial_choice(["usb-a", "usb-b"]), Some("usb-a".to_string()));
+        assert_eq!(serial_choice(["usb-1-part1"]), None);
+        assert_eq!(serial_choice(["wwn-0x5000", ""]), None);
+        assert_eq!(
+            serial_choice(["wwn-0x5000", "usb-a"]),
+            Some("usb-a".to_string())
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
