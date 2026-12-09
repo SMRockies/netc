@@ -29,6 +29,13 @@
   for as transitive, so an approval list does not read as a list of your own choices.
 - **Doctor checks approvals.** `netc doctor` reports an unreadable `approved.json`,
   approvals whose package left the store, and a committed file that is out of date.
+- **Read the listing from a script.** `netc approve-builds --json` prints only a JSON array
+  of `{number, key, status}` rows and nothing else, so it can be piped into `jq`. An empty
+  listing is `[]`. With `--check` it still exits 1 while a decision is pending, and the
+  count goes to stderr so the array stays clean.
+- **Let an old decision expire.** `netc approve-builds --expire <days>` files approvals
+  older than that many days back to pending, and says how many it moved. The scripts of
+  those packages stay skipped until someone decides again, so `--check` fails until then.
 
 ## 0.3.0 — 2026-12-08
 

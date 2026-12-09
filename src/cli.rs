@@ -963,27 +963,30 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
         if let Some(days) = flags.expire {
             let now_secs = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as i64 / 1000)
+                .map(|duration| duration.as_millis() as i64 / 1000)
                 .unwrap();
-            let cutoff_i64 = now_secs - (days * 86400);
-            let mut changed = 0;
-            let mut approvals = crate::config::load_approvals_or_error(context)?;
-            for entry in approvals.values_mut() {
-                if entry.status == crate::config::ApprovalStatus::Approved
-                    && entry.approved_at > 0
-                    && entry.approved_at < cutoff_i64
-                {
-                    entry.status = crate::config::ApprovalStatus::Pending;
-                    entry.approved_at = 0;
-                    changed += 1;
+            let cutoff = now_secs - (days * 86400);
+            let mut expired = 0;
+            // The same locked read-modify-write every other decision uses: a concurrent
+            // install filing an entry must not be lost by this write, nor this one by its.
+            crate::config::update_approvals(context, |approvals| {
+                for entry in approvals.values_mut() {
+                    if entry.status == crate::config::ApprovalStatus::Approved
+                        && entry.approved_at > 0
+                        && entry.approved_at < cutoff
+                    {
+                        entry.status = crate::config::ApprovalStatus::Pending;
+                        entry.approved_at = 0;
+                        expired += 1;
+                    }
                 }
-            }
-            if changed > 0 {
-                crate::config::save_approvals(context, &approvals)?;
+                Ok(expired > 0)
+            })?;
+            if expired > 0 {
                 eprintln!(
                     "{} expired {} approval(s) back to pending",
                     util::yellow("netc:"),
-                    changed
+                    expired
                 );
             }
         }
