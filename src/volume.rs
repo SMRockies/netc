@@ -8,7 +8,7 @@
 //! second drive is refused needs two drives, which a test machine does not have.
 
 use std::path::Path;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
 
 /// A drive that holds a path: its identity, and whether it is removable media.
@@ -125,7 +125,51 @@ fn platform(path: &Path) -> Option<(String, bool)> {
 /// tells them apart.
 #[cfg(target_os = "linux")]
 fn filesystem_id(device: u64) -> String {
-    name_of_drive(hardware_id(device), uuid_of_device(device), device)
+    let by_id = by_id_dir();
+    let by_uuid = by_uuid_dir();
+    // The links name the whole disk, so a partition is mapped to it first. Without sysfs the
+    // device number stands for itself, and the links for it are tried as they are.
+    let disk = disk_device(device).unwrap_or(device);
+    filesystem_id_with(&by_id, &by_uuid, disk, device)
+}
+
+/// The same choice against the directories given, so a test can name a drive from links it
+/// made itself.
+#[cfg(target_os = "linux")]
+fn filesystem_id_with(by_id: &Path, by_uuid: &Path, disk: u64, device: u64) -> String {
+    name_of_drive(
+        hardware_id(by_id, disk),
+        uuid_of_device(by_uuid, device),
+        device,
+    )
+}
+
+/// The directory udev keeps the serial links in. `NETC_DISK_BY_ID` overrides it, the way
+/// `NETC_VOLUME_ID` overrides the drive itself; a test uses it.
+#[cfg(target_os = "linux")]
+fn by_id_dir() -> PathBuf {
+    overridable_dir("NETC_DISK_BY_ID", "/dev/disk/by-id")
+}
+
+/// The directory udev keeps the filesystem UUID links in, with the same override.
+#[cfg(target_os = "linux")]
+fn by_uuid_dir() -> PathBuf {
+    overridable_dir("NETC_DISK_BY_UUID", "/dev/disk/by-uuid")
+}
+
+#[cfg(target_os = "linux")]
+fn overridable_dir(variable: &str, default: &str) -> PathBuf {
+    choose_dir(std::env::var_os(variable), default)
+}
+
+/// A directory from an override, or the default when there is none. An empty value counts as
+/// none, as it does for `NETC_VOLUME_ID`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn choose_dir(value: Option<std::ffi::OsString>, default: &str) -> PathBuf {
+    match value {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => PathBuf::from(default),
+    }
 }
 
 /// The name of a drive from what the system offers, in order of trust: the hardware serial,
@@ -139,15 +183,13 @@ fn name_of_drive(serial: Option<String>, uuid: Option<String>, device: u64) -> S
     }
 }
 
-/// The hardware serial of the disk that holds this device, from `/dev/disk/by-id`, which udev
+/// The hardware serial of the disk with this number, from `/dev/disk/by-id`, which udev
 /// keeps. `None` when the system keeps no such link or the maker wrote no serial.
 #[cfg(target_os = "linux")]
-fn hardware_id(device: u64) -> Option<String> {
+fn hardware_id(by_id: &Path, disk: u64) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
 
-    // The links name the whole disk, so a partition has to be mapped to it first.
-    let disk = disk_device(device)?;
-    let entries = std::fs::read_dir("/dev/disk/by-id").ok()?;
+    let entries = std::fs::read_dir(by_id).ok()?;
     let names: Vec<String> = entries
         .flatten()
         .filter(|entry| {
@@ -213,10 +255,10 @@ fn device_number(text: &str) -> Option<u64> {
 /// The filesystem UUID of the block device with this number, from `/dev/disk/by-uuid`, which
 /// udev keeps up to date. Two sticks formatted alike still have different UUIDs.
 #[cfg(target_os = "linux")]
-fn uuid_of_device(device: u64) -> Option<String> {
+fn uuid_of_device(by_uuid: &Path, device: u64) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
 
-    let entries = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
+    let entries = std::fs::read_dir(by_uuid).ok()?;
     for entry in entries.flatten() {
         let link = entry.path();
         // Resolving the link and reading the block device it names gives the device number,
@@ -329,7 +371,24 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{name_of_drive, plist_flag, plist_string, removable_of, serial_choice};
+    use super::{choose_dir, name_of_drive, plist_flag, plist_string, removable_of, serial_choice};
+    use std::path::Path;
+
+    #[test]
+    fn a_directory_override_replaces_the_default_and_an_empty_one_does_not() {
+        assert_eq!(
+            choose_dir(Some("/tmp/by-id".into()), "/dev/disk/by-id").as_path(),
+            Path::new("/tmp/by-id")
+        );
+        assert_eq!(
+            choose_dir(None, "/dev/disk/by-id").as_path(),
+            Path::new("/dev/disk/by-id")
+        );
+        assert_eq!(
+            choose_dir(Some("".into()), "/dev/disk/by-uuid").as_path(),
+            Path::new("/dev/disk/by-uuid")
+        );
+    }
 
     #[test]
     fn a_drive_is_named_by_its_serial_then_its_uuid_then_its_number() {
@@ -358,6 +417,49 @@ mod tests {
             serial_choice(["wwn-0x5000", "usb-a"]),
             Some("usb-a".to_string())
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_serial_is_chosen_before_the_uuid_and_the_uuid_before_the_number() {
+        use super::filesystem_id_with;
+        use std::os::unix::fs::{symlink, MetadataExt};
+
+        let root = std::env::temp_dir().join(format!("netc-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let by_id = root.join("by-id");
+        let by_uuid = root.join("by-uuid");
+        std::fs::create_dir_all(&by_id).expect("creating the by-id directory");
+        std::fs::create_dir_all(&by_uuid).expect("creating the by-uuid directory");
+        // A device every Linux system has. Only its number matters: the links point at it, so
+        // they are read as links to the drive under test.
+        let device = std::fs::metadata("/dev/null")
+            .expect("reading /dev/null")
+            .rdev();
+        symlink("/dev/null", by_id.join("usb-b")).expect("linking a serial name");
+        symlink("/dev/null", by_id.join("usb-a")).expect("linking a second serial name");
+        symlink("/dev/null", by_uuid.join("1A2B-3C4D")).expect("linking a filesystem uuid");
+
+        // The serial wins, and the names are sorted.
+        assert_eq!(
+            filesystem_id_with(&by_id, &by_uuid, device, device),
+            "id:usb-a"
+        );
+        // Without a serial, the filesystem UUID is used.
+        std::fs::remove_file(by_id.join("usb-a")).expect("removing a link");
+        std::fs::remove_file(by_id.join("usb-b")).expect("removing a link");
+        assert_eq!(
+            filesystem_id_with(&by_id, &by_uuid, device, device),
+            "uuid:1a2b-3c4d"
+        );
+        // With neither, the device number in hexadecimal.
+        std::fs::remove_file(by_uuid.join("1A2B-3C4D")).expect("removing a link");
+        assert_eq!(
+            filesystem_id_with(&by_id, &by_uuid, device, device),
+            format!("{device:x}")
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]

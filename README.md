@@ -130,7 +130,9 @@ Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`,
 `NETC_LIBC` (`glibc` or `musl`, overrides libc detection on Linux),
 `NETC_NODE_MAJOR` (the Node major netc records for a build; a test uses it so a rebuild can
 be checked on a machine with one Node), `NETC_VOLUME_ID` and `NETC_VOLUME_REMOVABLE` (the drive
-netc believes a project is on; tests use them, because a test machine has one drive).
+netc believes a project is on; tests use them, because a test machine has one drive),
+`NETC_DISK_BY_ID` and `NETC_DISK_BY_UUID` (on Linux, the directories netc reads drive names
+from; tests use them).
 
 ## On-disk layout
 
