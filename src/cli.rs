@@ -977,6 +977,9 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                     {
                         entry.status = crate::config::ApprovalStatus::Pending;
                         entry.approved_at = 0;
+                        // The per-event decisions go too: an event approved earlier would
+                        // otherwise keep running while the entry reads as pending.
+                        entry.events.clear();
                         expired += 1;
                     }
                 }

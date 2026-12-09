@@ -34,8 +34,10 @@
   listing is `[]`. With `--check` it still exits 1 while a decision is pending, and the
   count goes to stderr so the array stays clean.
 - **Let an old decision expire.** `netc approve-builds --expire <days>` files approvals
-  older than that many days back to pending, and says how many it moved. The scripts of
-  those packages stay skipped until someone decides again, so `--check` fails until then.
+  older than that many days back to pending, and says how many it moved. The per-event
+  decisions go with it, so an event approved earlier cannot keep running while the entry
+  reads as pending. The scripts of those packages stay skipped until someone decides
+  again, so `--check` fails until then.
 
 ## 0.3.0 — 2026-12-08
 
