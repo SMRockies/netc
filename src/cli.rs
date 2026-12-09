@@ -28,6 +28,7 @@ struct Flags {
     pending: bool,
     check: bool,
     stale: bool,
+    json: bool,
     /// Events named by `--event`, in the order given, so one event can be decided alone.
     events: Vec<String>,
     home: Option<PathBuf>,
@@ -56,6 +57,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--require-approvals" => flags.require_approvals = true,
             "--pending" => flags.pending = true,
             "--check" => flags.check = true,
+            "--json" => flags.json = true,
             "--stale" => flags.stale = true,
             "--event" => {
                 index += 1;
@@ -844,8 +846,28 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             return Ok(0);
         }
         let pending = rows.len();
-        for (number, key, entry) in rows {
-            print_decision_row(number, key, entry);
+        for (number, key, entry) in &rows {
+            print_decision_row(*number, key, entry);
+        }
+        if flags.json {
+            // Emit a JSON array of {number, key, status}
+            let items: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(number, key, entry)| {
+                    let status = match entry.status {
+                        crate::config::ApprovalStatus::Pending => "pending",
+                        crate::config::ApprovalStatus::Denied => "denied",
+                        crate::config::ApprovalStatus::Approved => "approved",
+                    };
+                    serde_json::json!({
+                        "number": number,
+                        "key": key,
+                        "status": status
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&items).unwrap());
+            return Ok(0);
         }
         if flags.check {
             eprintln!(
