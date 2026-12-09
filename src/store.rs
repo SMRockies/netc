@@ -132,6 +132,21 @@ fn node_major_of(text: &str) -> Option<String> {
     (!major.is_empty()).then_some(major)
 }
 
+/// Store entries whose recorded Node major is not the one running now, with the major that
+/// built each one. `doctor` reports these; the next install rebuilds them.
+pub fn builds_from_another_node(context: &Context) -> Result<Vec<(String, String)>> {
+    let Some(current) = node_major() else {
+        return Ok(Vec::new());
+    };
+    Ok(list_installed(context)?
+        .into_iter()
+        .filter_map(|meta| {
+            let built_with = meta.node?;
+            (built_with != current).then(|| (format!("{}@{}", meta.name, meta.version), built_with))
+        })
+        .collect())
+}
+
 /// The major that built this entry, when it is not the one running now. Only an entry that
 /// ran its events is judged: one with no gated scripts has nothing to rebuild, and one
 /// written before majors were recorded says nothing about the runtime.

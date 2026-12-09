@@ -1348,6 +1348,23 @@ fn command_doctor(context: &Context) -> Result<u8> {
         util::human_bytes(total)
     );
 
+    // Entries a Node upgrade left behind: native code built for another runtime, which the
+    // next install rebuilds because its approved events run again.
+    let stale = store::builds_from_another_node(context)?;
+    if !stale.is_empty() {
+        println!(
+            "{:<14} {} build(s) from another Node; the next install rebuilds them",
+            "node builds",
+            stale.len()
+        );
+        for (key, built_with) in &stale {
+            println!(
+                "  {key} {}",
+                util::dim(&format!("was built with Node {built_with}"))
+            );
+        }
+    }
+
     // The approvals that gate builds here, and the file a project commits.
     match crate::config::load_approvals_or_error(context) {
         Err(error) => println!(

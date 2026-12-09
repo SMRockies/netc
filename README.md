@@ -127,7 +127,9 @@ Windows, in PowerShell:
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
 Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`,
-`NETC_LIBC` (`glibc` or `musl`, overrides libc detection on Linux).
+`NETC_LIBC` (`glibc` or `musl`, overrides libc detection on Linux),
+`NETC_NODE_MAJOR` (the Node major netc records for a build; a test uses it so a rebuild can
+be checked on a machine with one Node).
 
 ## On-disk layout
 
