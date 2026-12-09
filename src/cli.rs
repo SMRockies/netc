@@ -524,16 +524,35 @@ fn listed_entries(
     approvals.iter().collect()
 }
 
+/// Why a project entry does not cover the project in front of it, when it does not: another
+/// drive at this path, an entry recorded before drives were kept, or a drive that cannot be
+/// read. `None` for package entries and for an entry that applies here.
+fn drive_mismatch(key: &str, entry: &crate::config::ApprovalEntry) -> Option<&'static str> {
+    if !entry.project {
+        return None;
+    }
+    match (entry.volume.as_deref(), crate::volume::of(Path::new(key))) {
+        (Some(recorded), Some(current)) if recorded == current.id => None,
+        (Some(_), Some(_)) => Some("another drive"),
+        (Some(_), None) => Some("this drive cannot be read"),
+        (None, _) => Some("no drive recorded"),
+    }
+}
+
 /// The rows the listing prints, as `(number, key, entry)`. The number is the entry's
 /// position in the full list even when `--pending` hides the decided ones, so a number
-/// seen in either view names the same entry.
+/// seen in either view names the same entry. A project entry that is approved for another
+/// drive still belongs in the pending view: its scripts will not run here.
 fn listing_rows<'a>(
     entries: &[ListedEntry<'a>],
     pending_only: bool,
 ) -> Vec<(usize, &'a String, &'a crate::config::ApprovalEntry)> {
     let mut rows = Vec::new();
     for (index, (key, entry)) in entries.iter().enumerate() {
-        if pending_only && entry.status != crate::config::ApprovalStatus::Pending {
+        if pending_only
+            && entry.status != crate::config::ApprovalStatus::Pending
+            && drive_mismatch(key, entry).is_none()
+        {
             continue;
         }
         rows.push((index + 1, *key, *entry));
@@ -597,6 +616,12 @@ fn print_decision_row(
     // saying in a list people read as their own choices.
     if transitive {
         detail.push_str(&format!(" {}", util::dim("(transitive)")));
+    }
+    if let Some(reason) = drive_mismatch(key, entry) {
+        detail.push_str(&format!(
+            " {}",
+            util::yellow(&format!("({reason}: its scripts are skipped here)"))
+        ));
     }
     println!("  [{number}] {:<20}{key}{detail}", decision_column(entry));
 }
@@ -1190,12 +1215,19 @@ fn decide_entry(
         }
     }
     if *decision == crate::config::ApprovalStatus::Approved {
-        entry.approved_at = util::now_secs_i64();
         // A project decision binds to the drive it was made on: another stick at the same
-        // path must ask again.
+        // path must ask again. With no readable drive there is nothing to bind it to, and the
+        // gate would refuse the entry, so the decision is refused instead of recorded.
         if entry.project {
-            entry.volume = crate::volume::of(Path::new(key)).map(|volume| volume.id);
+            let Some(volume) = crate::volume::of(Path::new(key)) else {
+                bail!(
+                    "the drive that holds {key} cannot be read, so an approval cannot be \
+                     bound to it; run this again when the drive can be read"
+                );
+            };
+            entry.volume = Some(volume.id);
         }
+        entry.approved_at = util::now_secs_i64();
         pin_decision_to_copy(context, entry, key)?;
     }
     Ok(())
@@ -1438,14 +1470,26 @@ fn command_doctor(context: &Context) -> Result<u8> {
 
     let project = project_dir();
     println!("{:<14} {}", "project", project.display());
-    if crate::volume::is_removable(&project) {
-        println!(
-            "  {}",
-            util::yellow(
-                "removable media: a script approval is bound to this drive, and a committed \
-                 file here is not adopted"
-            )
-        );
+    match crate::volume::of(&project) {
+        Some(volume) if volume.removable => {
+            println!(
+                "  {}",
+                util::yellow(
+                    "removable media: a script approval is bound to this drive, and a committed \
+                     file here is not adopted"
+                )
+            );
+        }
+        Some(_) => {}
+        None => {
+            println!(
+                "  {}",
+                util::yellow(
+                    "the drive cannot be read: project scripts stay skipped, and no new \
+                     approval can be bound to it"
+                )
+            );
+        }
     }
 
     let path_value = std::env::var_os("PATH").unwrap_or_default();

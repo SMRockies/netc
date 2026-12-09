@@ -283,8 +283,12 @@ project's own scripts are different: they run from the stick, with your permissi
 
 * A project's script approval is bound to the drive it was decided on, not only to the path.
   Another stick mounted at `E:` does not inherit the decision, and its scripts stay skipped
-  until you approve them on that drive. An approval recorded before netc 0.4.0 carries no drive
-  and no longer counts, so those projects ask once more.
+  until you approve them on that drive. The drive is named by its volume serial on Windows and
+  its filesystem UUID on Linux and macOS, so the same stick keeps its approval when it is
+  mounted again. A drive that cannot be read matches nothing: its scripts stay skipped,
+  `approve-builds --check` fails, and `approve` refuses until the drive can be read. An
+  approval recorded before netc 0.4.0 carries no drive and no longer counts, so those projects
+  ask once more.
 * A committed `netc.approvals.json` on removable media is not adopted for the project's own
   scripts. The file is code from that drive, so this device decides.
 * Before any project script runs, netc checks that each `node_modules/<name>` still resolves

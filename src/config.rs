@@ -907,10 +907,15 @@ pub fn project_event_decisions(
     let volume = project_volume(project_root);
     let entry = load_approvals(context).remove(&project_key(project_root));
     // The scripts and the drive: a decision about one stick does not travel to another one
-    // that happens to be mounted at the same path.
-    let covers = entry
-        .as_ref()
-        .is_some_and(|entry| entry.integrity == hash && entry.volume == volume);
+    // that happens to be mounted at the same path. A drive that cannot be read matches
+    // nothing, and neither does an entry that was recorded without one, so a failure to read
+    // the drive refuses the scripts instead of allowing them.
+    let covers = match (&entry, &volume) {
+        (Some(entry), Some(volume)) => {
+            entry.integrity == hash && entry.volume.as_deref() == Some(volume.as_str())
+        }
+        _ => false,
+    };
     crate::scripts::gated_map(&project.scripts)
         .into_keys()
         .map(|event| {
@@ -951,16 +956,25 @@ pub fn record_pending_project(
 ) -> Result<()> {
     let key = project_key(project_root);
     let hash = project_scripts_hash(project);
-    let volume = project_volume(project_root);
+    // A drive that cannot be read cannot bind a decision to anything. Leave the record alone:
+    // the gate refuses the scripts anyway, and a decision made earlier comes back if the same
+    // drive is readable again. Writing `None` here would throw it away.
+    let Some(volume) = project_volume(project_root) else {
+        return Ok(());
+    };
     update_approvals(context, |approvals| {
         match approvals.get_mut(&key) {
             // Same scripts on the same drive: the recorded decision still applies.
-            Some(entry) if entry.integrity == hash && entry.volume == volume => Ok(false),
+            Some(entry)
+                if entry.integrity == hash && entry.volume.as_deref() == Some(volume.as_str()) =>
+            {
+                Ok(false)
+            }
             // The scripts moved, or this is another drive at the same path, so the earlier
             // decision was about other code on another device.
             Some(entry) => {
                 entry.integrity = hash;
-                entry.volume = volume.clone();
+                entry.volume = Some(volume.clone());
                 entry.status = ApprovalStatus::Pending;
                 entry.approved_at = 0;
                 entry.events.clear();
@@ -977,7 +991,7 @@ pub fn record_pending_project(
                         scripts: project_scripts_snapshot(project),
                         tree: String::new(),
                         events: BTreeMap::new(),
-                        volume,
+                        volume: Some(volume.clone()),
                     },
                 );
                 Ok(true)

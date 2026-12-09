@@ -6,8 +6,10 @@
   volume it was decided on, so another USB stick mounted at the same letter does not inherit
   it. A committed `netc.approvals.json` on removable media is not adopted for the project's own
   scripts, a `node_modules` link that does not resolve into the store is rebuilt before any
-  script runs, and `netc doctor` says when the project is on removable media. An approval
-  recorded before this version carries no drive, so those projects ask once more.
+  script runs, and `netc doctor` says when the project is on removable media. The drive is
+  named by its volume serial on Windows and its filesystem UUID on Linux and macOS. A drive
+  that cannot be read matches no approval, so its scripts stay skipped. An approval recorded
+  before this version carries no drive, so those projects ask once more.
 - **A skipped event can fail the install.** `netc install --require-approvals` (and
   `netc add`) exits non-zero and names the lifecycle events held back for lack of a
   decision, so a clean CI runner cannot finish a build with no scripts run. A denied

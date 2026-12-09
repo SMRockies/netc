@@ -14,9 +14,9 @@ use std::path::PathBuf;
 /// A drive that holds a path: its identity, and whether it is removable media.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    /// Stable for one device: the volume serial on Windows, the volume UUID on macOS, the
-    /// device number on other systems. Two drives never share it, and a reformat can change
-    /// it, which only makes a decision stale.
+    /// Stable for one device: the volume serial on Windows, the filesystem UUID on Linux and
+    /// macOS, the device number where no UUID is kept. Two drives never share it, and a
+    /// reformat can change it, which only makes a decision stale.
     pub id: String,
     /// True for a USB stick or another removable disk.
     pub removable: bool,
@@ -115,7 +115,44 @@ fn platform(path: &Path) -> Option<(String, bool)> {
     use std::os::unix::fs::MetadataExt;
 
     let device = std::fs::metadata(path).ok()?.dev();
-    Some((format!("{device:x}"), removable_for(path, device)))
+    Some((filesystem_id(device), removable_for(path, device)))
+}
+
+/// The filesystem UUID where the system keeps one, and the device number where it does not.
+/// A UUID is the same across remounts and across machines, so the same stick keeps its
+/// identity; a device number can change after a remount.
+#[cfg(target_os = "linux")]
+fn filesystem_id(device: u64) -> String {
+    uuid_of_device(device)
+        .map(|uuid| format!("uuid:{uuid}"))
+        .unwrap_or_else(|| format!("{device:x}"))
+}
+
+/// The filesystem UUID of the block device with this number, from `/dev/disk/by-uuid`, which
+/// udev keeps up to date. Two sticks formatted alike still have different UUIDs.
+#[cfg(target_os = "linux")]
+fn uuid_of_device(device: u64) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+
+    let entries = std::fs::read_dir("/dev/disk/by-uuid").ok()?;
+    for entry in entries.flatten() {
+        let link = entry.path();
+        // Resolving the link and reading the block device it names gives the device number,
+        // which is what a path on the mounted filesystem reports.
+        let same = std::fs::metadata(&link).is_ok_and(|metadata| metadata.rdev() == device);
+        if same {
+            let uuid = entry.file_name().to_string_lossy().trim().to_lowercase();
+            if !uuid.is_empty() {
+                return Some(uuid);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn filesystem_id(device: u64) -> String {
+    format!("{device:x}")
 }
 
 /// Whether the device behind `dev` reports itself as removable, from sysfs. A device number
