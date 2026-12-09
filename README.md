@@ -184,6 +184,8 @@ netc never runs them for a version you have not approved:
 Add `--require-approvals` to `netc install` or `netc add` to make a held-back event an
 error instead of a warning: it exits non-zero and names the events that need a decision.
 That is what CI should use, so a job cannot pass with no scripts run.
+It cannot be combined with `--ignore-scripts`, which skips every script: the pair is
+refused, because it would report success while nothing ran.
 
 `--ignore-scripts` skips every lifecycle script for that run and files nothing. The
 store keeps `scripts_run` in `meta\<name>@<version>.json`, so an entry whose scripts were

@@ -6,6 +6,8 @@
   `netc add`) exits non-zero and names the lifecycle events held back for lack of a
   decision, so a clean CI runner cannot finish a build with no scripts run. A denied
   event is a decision and does not fail the run. The default stays a warning.
+  `--ignore-scripts` cannot be paired with it: that flag skips every script, so the
+  pair is refused instead of passing with nothing run.
 
 ## 0.3.0 — 2026-12-08
 

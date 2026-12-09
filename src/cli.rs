@@ -161,6 +161,15 @@ fn command_init() -> Result<u8> {
 }
 
 fn command_install(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
+    // One flag skips every lifecycle script, the other fails when a script is skipped.
+    // Together they would pass while nothing ran, which is the case the strict flag exists
+    // to stop, so the pair is refused instead of quietly doing nothing.
+    if flags.require_approvals && flags.ignore_scripts {
+        bail!(
+            "--require-approvals and --ignore-scripts cannot be used together: one skips every \
+             lifecycle script, the other fails when a script is skipped; drop one of them"
+        );
+    }
     adopt_project_approvals(context);
     if flags.global {
         if params.is_empty() {
