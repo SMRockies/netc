@@ -8,6 +8,23 @@
   event is a decision and does not fail the run. The default stays a warning.
   `--ignore-scripts` cannot be paired with it: that flag skips every script, so the
   pair is refused instead of passing with nothing run.
+- **Check the committed approvals.** `netc approve-builds export --check` exits non-zero
+  and names the entries when `netc.approvals.json` differs from this machine's decisions, so
+  CI catches an approval that was never committed. It writes nothing.
+- **Share a project's own decisions.** `netc.approvals.json` now carries a decision about
+  the project's `preinstall`/`postinstall` under `name@version`, tied to the scripts
+  fingerprint, so a clone or CI checkout starts from the repository's decision. A decision
+  made on the device still wins, and edited scripts need a new one.
+- **Decide everything pending at once.** `netc approve-builds approve --all` and
+  `deny --all` cover every pending entry, so a first install of a real tree takes one
+  command.
+- **Keep the output of a failed run.** The execution log now stores the last lines a
+  failed script wrote, and `netc approve-builds log --prune` keeps only the newest 200
+  runs.
+- **See what you did not ask for.** The listing marks a package the project did not ask
+  for as transitive, so an approval list does not read as a list of your own choices.
+- **Doctor checks approvals.** `netc doctor` reports an unreadable `approved.json`,
+  approvals whose package left the store, and a committed file that is out of date.
 
 ## 0.3.0 — 2026-12-08
 
