@@ -290,13 +290,13 @@ project's own scripts are different: they run from the stick, with your permissi
 
   | system | the name of a drive |
   | --- | --- |
-  | Windows | the volume serial number |
+  | Windows | the disk's hardware serial, then the volume serial number |
   | Linux | the disk's hardware serial from `/dev/disk/by-id`, then the filesystem UUID from `/dev/disk/by-uuid`, then the device number |
   | macOS | the volume UUID |
 
-  Linux tries the serial first because two sticks written from one image share a filesystem
-  UUID; the serial is burned into the hardware, so it tells them apart. When the system keeps
-  none of these names, the device number is used.
+  Linux and Windows try the hardware serial first because two sticks written from one image
+  share a filesystem UUID or a volume serial; the serial is burned into the hardware, so it
+  tells them apart. When the system keeps none of these names, the device number is used.
 
   A drive that cannot be read matches nothing: its scripts stay skipped,
   `approve-builds --check` fails, and `approve` refuses until the drive can be read. An

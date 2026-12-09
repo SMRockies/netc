@@ -14,10 +14,9 @@ use std::path::PathBuf;
 /// A drive that holds a path: its identity, and whether it is removable media.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    /// Stable for one device: the volume serial on Windows, the hardware serial on Linux, the
-    /// volume UUID on macOS, and a filesystem UUID or device number where nothing better is
-    /// kept. Two drives never share it unless one was cloned from the other, and a reformat
-    /// can change it, which only makes a decision stale.
+    /// Stable for one device: the disk's hardware serial where the system gives it, then a
+    /// volume serial, filesystem UUID or device number. Two sticks written from one image
+    /// share the second kind but not the first, which is why it comes first.
     pub id: String,
     /// True for a USB stick or another removable disk.
     pub removable: bool,
@@ -59,6 +58,26 @@ extern "system" {
         fs_name_size: u32,
     ) -> i32;
     fn GetDriveTypeW(root: *const u16) -> u32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *mut std::ffi::c_void,
+        creation: u32,
+        flags: u32,
+        template: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn DeviceIoControl(
+        device: *mut std::ffi::c_void,
+        code: u32,
+        input: *mut std::ffi::c_void,
+        input_size: u32,
+        output: *mut std::ffi::c_void,
+        output_size: u32,
+        returned: *mut u32,
+        overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
 }
 
 #[cfg(windows)]
@@ -92,8 +111,172 @@ fn platform(path: &Path) -> Option<(String, bool)> {
         if ok == 0 {
             return None;
         }
-        Some((format!("{serial:08x}"), kind == DRIVE_REMOVABLE))
+        let hardware = hardware_serial(&root);
+        let id = name_of_windows_drive(hardware, Some(serial))?;
+        Some((id, kind == DRIVE_REMOVABLE))
     }
+}
+
+/// The name of a drive from the names Windows can give it: the serial burned into the disk
+/// first, because a disk image copies the volume serial but not the hardware, then the volume
+/// serial.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn name_of_windows_drive(hardware: Option<String>, volume_serial: Option<u32>) -> Option<String> {
+    match (hardware, volume_serial) {
+        (Some(serial), _) => Some(format!("hw:{serial}")),
+        (None, Some(serial)) => Some(format!("vol:{serial:08x}")),
+        (None, None) => None,
+    }
+}
+
+/// A device handle that is closed when it goes out of scope.
+#[cfg(windows)]
+struct Device(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for Device {
+    fn drop(&mut self) {
+        // SAFETY: the handle came from `CreateFileW` and is closed once.
+        unsafe {
+            CloseHandle(self.0);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn open_device(name: &str) -> Option<Device> {
+    /// `FILE_SHARE_READ | FILE_SHARE_WRITE`, `OPEN_EXISTING`, and no access rights, which is
+    /// enough for a property or extent query.
+    const SHARE: u32 = 1 | 2;
+    const OPEN_EXISTING: u32 = 3;
+    const INVALID_HANDLE_VALUE: *mut std::ffi::c_void = -1isize as *mut std::ffi::c_void;
+
+    let name = wide(name);
+    // SAFETY: the name is NUL-terminated, and every optional pointer is null.
+    let handle = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            0,
+            SHARE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        None
+    } else {
+        Some(Device(handle))
+    }
+}
+
+/// Performs an `IOCTL` that only reads into a buffer.
+#[cfg(windows)]
+fn device_io_control(
+    device: &Device,
+    code: u32,
+    query: &mut [u8],
+    output: &mut [u8],
+) -> Option<usize> {
+    let mut returned: u32 = 0;
+    let input = if query.is_empty() {
+        std::ptr::null_mut()
+    } else {
+        query.as_mut_ptr().cast()
+    };
+    // SAFETY: both buffers are live for the call and are given with their own lengths, and the
+    // returned count is checked against the output before it is used.
+    let ok = unsafe {
+        DeviceIoControl(
+            device.0,
+            code,
+            input,
+            query.len() as u32,
+            output.as_mut_ptr().cast(),
+            output.len() as u32,
+            &mut returned,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let returned = returned as usize;
+    (returned <= output.len()).then_some(returned)
+}
+
+#[cfg(windows)]
+fn u32_at(buffer: &[u8], offset: usize) -> Option<u32> {
+    let bytes = buffer.get(offset..offset.checked_add(4)?)?;
+    let mut value = [0u8; 4];
+    value.copy_from_slice(bytes);
+    Some(u32::from_ne_bytes(value))
+}
+
+/// The serial burned into the disk that holds the volume at `root`, from the storage
+/// descriptor. `None` when the disk cannot be opened or keeps no serial, which leaves the
+/// volume serial to name the drive.
+#[cfg(windows)]
+fn hardware_serial(root: &Path) -> Option<String> {
+    physical_serial(disk_number(root)?)
+}
+
+/// The number of the physical disk that starts the volume at `root`, as the volume reports its
+/// disk extents.
+#[cfg(windows)]
+fn disk_number(root: &Path) -> Option<u32> {
+    /// `IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS`.
+    const DISK_EXTENTS: u32 = 0x0056_0000;
+
+    // Only a local volume can name a physical disk; a network share has none. A canonical
+    // path arrives as `\\?\C:\`, and the volume device is named as `\\.\C:`.
+    let text = root.to_string_lossy();
+    let letter = text.trim_start_matches(r"\\?\").trim_end_matches('\\');
+    if letter.len() != 2 || !letter.ends_with(':') {
+        return None;
+    }
+    let volume = open_device(&format!("\\\\.\\{letter}"))?;
+    // A header of two `u32`s, then one `DISK_EXTENT` per disk: a disk number, a start offset
+    // and a length.
+    let mut output = [0u8; 8 + 24 * 8];
+    device_io_control(&volume, DISK_EXTENTS, &mut [], &mut output)?;
+    let count = u32_at(&output, 0)?;
+    if count == 0 {
+        return None;
+    }
+    u32_at(&output, 8)
+}
+
+/// The serial the maker wrote into physical disk `disk`, from the storage device descriptor.
+#[cfg(windows)]
+fn physical_serial(disk: u32) -> Option<String> {
+    /// `IOCTL_STORAGE_QUERY_PROPERTY`.
+    const QUERY_PROPERTY: u32 = 0x002D_1400;
+    // `StorageDeviceProperty` with `PropertyStandardQuery`, then padding.
+    let mut query = [0u8; 12];
+
+    let device = open_device(&format!("\\\\.\\PhysicalDrive{disk}"))?;
+    let mut output = vec![0u8; 4096];
+    let returned = device_io_control(&device, QUERY_PROPERTY, &mut query, &mut output)?;
+    // `STORAGE_DEVICE_DESCRIPTOR`: the serial's offset is the seventh `u32` in it.
+    let offset = u32_at(&output, 24)? as usize;
+    if offset == 0 || offset >= returned {
+        return None;
+    }
+    let bytes = &output[offset..returned];
+    let end = bytes
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(bytes.len());
+    let serial = String::from_utf8_lossy(&bytes[..end]).trim().to_lowercase();
+    let usable = !serial.is_empty() && !serial.chars().any(char::is_control);
+    usable.then_some(serial)
 }
 
 /// The root of the volume a path is on: `E:\` for `E:\work\app`, or the share for a UNC path.
@@ -371,7 +554,10 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{choose_dir, name_of_drive, plist_flag, plist_string, removable_of, serial_choice};
+    use super::{
+        choose_dir, name_of_drive, name_of_windows_drive, plist_flag, plist_string, removable_of,
+        serial_choice,
+    };
     use std::path::Path;
 
     #[test]
@@ -388,6 +574,19 @@ mod tests {
             choose_dir(Some("".into()), "/dev/disk/by-uuid").as_path(),
             Path::new("/dev/disk/by-uuid")
         );
+    }
+
+    #[test]
+    fn a_windows_drive_is_named_by_its_hardware_serial_then_its_volume_serial() {
+        assert_eq!(
+            name_of_windows_drive(Some("4c530001".to_string()), Some(0x1234_5678)),
+            Some("hw:4c530001".to_string())
+        );
+        assert_eq!(
+            name_of_windows_drive(None, Some(0x1234_5678)),
+            Some("vol:12345678".to_string())
+        );
+        assert_eq!(name_of_windows_drive(None, None), None);
     }
 
     #[test]
