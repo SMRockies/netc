@@ -808,6 +808,12 @@ fn note_unrun_events(
         {
             note_unrecorded_approval(&error);
         }
+        // `--require-approvals` fails the install and names what it held back.
+        for (event, _) in scripts::install_events(&snapshot.scripts) {
+            if decisions.get(event) == Some(&ApprovalStatus::Pending) {
+                context.note_needs_approval(format!("{name}@{version} {event}"));
+            }
+        }
     }
     for (event, _) in scripts::install_events(&snapshot.scripts) {
         if ran.contains(event) {

@@ -320,6 +320,14 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
     if !has_event {
         return Ok(());
     }
+    let name = if project.name.is_empty() {
+        dir.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("netc-project")
+            .to_string()
+    } else {
+        project.name.clone()
+    };
     let decisions = config::project_event_decisions(context, dir, project);
     match decisions.get(event) {
         Some(config::ApprovalStatus::Approved) => {}
@@ -341,7 +349,9 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
                 );
             }
             // Skipping quietly would look like a finished install, so say which event was
-            // held back and how to release it.
+            // held back and how to release it. `--require-approvals` turns this into an
+            // error once the install has finished.
+            context.note_needs_approval(format!("{name}@{} {event}", project.version));
             eprintln!(
                 "{} this project's {event} was skipped: its scripts need approval (run `netc \
                  approve-builds`)",
@@ -350,14 +360,6 @@ fn run_project_event(context: &Context, dir: &Path, project: &Manifest, event: &
             return Ok(());
         }
     }
-    let name = if project.name.is_empty() {
-        dir.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("netc-project")
-            .to_string()
-    } else {
-        project.name.clone()
-    };
     scripts::run_project_scripts(
         Some(context),
         dir,

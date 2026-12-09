@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A skipped event can fail the install.** `netc install --require-approvals` (and
+  `netc add`) exits non-zero and names the lifecycle events held back for lack of a
+  decision, so a clean CI runner cannot finish a build with no scripts run. A denied
+  event is a decision and does not fail the run. The default stays a warning.
+
 ## 0.3.0 — 2026-12-08
 
 - **One event at a time.** `netc approve-builds approve <n> --event postinstall` approves a

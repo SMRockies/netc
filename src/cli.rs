@@ -24,6 +24,7 @@ struct Flags {
     offline: bool,
     purge: bool,
     ignore_scripts: bool,
+    require_approvals: bool,
     pending: bool,
     check: bool,
     stale: bool,
@@ -52,6 +53,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "--offline" => flags.offline = true,
             "--purge" => flags.purge = true,
             "--ignore-scripts" => flags.ignore_scripts = true,
+            "--require-approvals" => flags.require_approvals = true,
             "--pending" => flags.pending = true,
             "--check" => flags.check = true,
             "--stale" => flags.stale = true,
@@ -126,7 +128,8 @@ pub fn run(args: Vec<String>) -> Result<u8> {
         flags.offline,
         flags.force,
     )?
-    .with_ignore_scripts(flags.ignore_scripts);
+    .with_ignore_scripts(flags.ignore_scripts)
+    .with_require_approvals(flags.require_approvals);
 
     match command.as_str() {
         "init" => command_init(),
@@ -192,6 +195,7 @@ fn command_install(context: &Context, flags: &Flags, params: &[String]) -> Resul
             }
         }
         println!("{} {}", util::dim("bin:"), context.bin_dir.display());
+        fail_on_skipped_events(context)?;
         return Ok(0);
     }
 
@@ -237,7 +241,34 @@ fn command_install(context: &Context, flags: &Flags, params: &[String]) -> Resul
     }
 
     print_stats(context);
+    fail_on_skipped_events(context)?;
     Ok(0)
+}
+
+/// With `--require-approvals`, an install that held back a lifecycle event for lack of a
+/// decision fails instead of reporting success: a fresh CI runner must not look built when
+/// nothing ran. A denied event is a decision, so it never fails the run.
+fn fail_on_skipped_events(context: &Context) -> Result<()> {
+    let skipped = context.skipped_events.borrow();
+    if !context.require_approvals || skipped.is_empty() {
+        return Ok(());
+    }
+    let mut listed = skipped
+        .iter()
+        .take(5)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n  ");
+    if skipped.len() > 5 {
+        listed.push_str(&format!("\n  and {} more", skipped.len() - 5));
+    }
+    bail!(
+        "{} lifecycle event(s) did not run because they need approval:\n  {}\ndecide them with \
+         `netc approve-builds`, then install again (or drop --require-approvals to skip \
+         scripts with a warning)",
+        skipped.len(),
+        listed
+    )
 }
 
 fn command_remove(context: &Context, flags: &Flags, params: &[String]) -> Result<u8> {
@@ -1284,6 +1315,7 @@ OPTIONS
       --copy       copy packages instead of linking (last-resort fallback)
       --offline    never touch the network; fail if something is not cached
       --ignore-scripts  skip preinstall/install/postinstall scripts
+      --require-approvals  fail an install when a lifecycle event was skipped (CI)
       --pending    with approve-builds, list only entries awaiting a decision
       --check      with approve-builds, exit non-zero while anything is pending (CI)
       --stale      with approve-builds forget, drop every entry nothing refers to

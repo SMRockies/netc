@@ -1,7 +1,7 @@
 //! Where the device store lives and how a run is configured.
 
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -59,6 +59,12 @@ pub struct Context {
     /// Force-skip every lifecycle script (`--ignore-scripts`). Off by default: package
     /// scripts run only for a `name@version` that `approved.json` approves.
     pub ignore_scripts: bool,
+    /// Fail the run when a lifecycle event was skipped for lack of a decision
+    /// (`--require-approvals`). Off by default: a skipped script is a warning.
+    pub require_approvals: bool,
+    /// The events this run held back because nothing has decided them yet. Recorded so
+    /// `--require-approvals` can fail after the install finishes, with the list in hand.
+    pub skipped_events: RefCell<Vec<String>>,
     pub stats: Stats,
 }
 
@@ -87,6 +93,8 @@ impl Context {
                 .unwrap_or_else(|| "https://registry.npmjs.org".to_string()),
             offline: offline || std::env::var_os("NETC_OFFLINE").is_some(),
             ignore_scripts: false,
+            require_approvals: false,
+            skipped_events: RefCell::new(Vec::new()),
             force,
             stats: Stats::default(),
             store_root,
@@ -133,6 +141,24 @@ impl Context {
             self.ignore_scripts = true;
         }
         self
+    }
+
+    /// Makes a skipped lifecycle event an error (the CLI's `--require-approvals`).
+    pub fn with_require_approvals(mut self, require: bool) -> Self {
+        if require {
+            self.require_approvals = true;
+        }
+        self
+    }
+
+    /// Notes an event that did not run because no decision covers it, so
+    /// `--require-approvals` can fail the run and name it. Repeats are dropped: one
+    /// install can meet the same entry more than once.
+    pub fn note_needs_approval(&self, what: String) {
+        let mut skipped = self.skipped_events.borrow_mut();
+        if !skipped.contains(&what) {
+            skipped.push(what);
+        }
     }
 }
 
