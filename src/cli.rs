@@ -23,6 +23,8 @@ struct Flags {
     force: bool,
     offline: bool,
     purge: bool,
+    prune: bool,
+    all: bool,
     ignore_scripts: bool,
     require_approvals: bool,
     pending: bool,
@@ -54,6 +56,8 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
             "-f" | "--force" => flags.force = true,
             "--offline" => flags.offline = true,
             "--purge" => flags.purge = true,
+            "--prune" => flags.prune = true,
+            "--all" => flags.all = true,
             "--ignore-scripts" => flags.ignore_scripts = true,
             "--require-approvals" => flags.require_approvals = true,
             "--pending" => flags.pending = true,
@@ -573,9 +577,14 @@ fn decision_word(decision: &crate::config::ApprovalStatus) -> &'static str {
     }
 }
 
-fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalEntry) {
+fn print_decision_row(
+    number: usize,
+    key: &str,
+    entry: &crate::config::ApprovalEntry,
+    transitive: bool,
+) {
     // The row shape is the same for every entry; only the trailing detail differs.
-    let detail = if entry.project {
+    let mut detail = if entry.project {
         // Keyed by the project path: these are the project's own netc.json scripts,
         // not a package tarball.
         format!(" {}", util::dim("(project scripts)"))
@@ -584,6 +593,11 @@ fn print_decision_row(number: usize, key: &str, entry: &crate::config::ApprovalE
     } else {
         format!(" (integrity: {})", entry.integrity)
     };
+    // A package nobody asked for came along with one that was asked for, which is worth
+    // saying in a list people read as their own choices.
+    if transitive {
+        detail.push_str(&format!(" {}", util::dim("(transitive)")));
+    }
     println!("  [{number}] {:<20}{key}{detail}", decision_column(entry));
 }
 
@@ -781,6 +795,10 @@ fn print_executions(context: &Context) -> Result<u8> {
             outcome,
             util::dim(&pinned),
         );
+        // The tail a failed run wrote, indented under its own line.
+        for line in &execution.output {
+            println!("  {}", util::dim(line));
+        }
     }
     if skipped > 0 {
         let note = format!(
@@ -792,11 +810,63 @@ fn print_executions(context: &Context) -> Result<u8> {
     Ok(0)
 }
 
+/// The packages this project asks for, and every package its lockfile pins. An entry that is
+/// pinned but not asked for came along as a dependency of a dependency.
+fn dependency_depth() -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let Some(root) = current_project_root() else {
+        return Default::default();
+    };
+    let Ok(Some(lock)) = manifest::load_lock(&root) else {
+        return Default::default();
+    };
+    let direct = lock
+        .importers
+        .get(".")
+        .map(|importer| {
+            importer
+                .dependencies
+                .iter()
+                .chain(importer.dev_dependencies.iter())
+                .map(|(name, version)| format!("{name}@{version}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    (direct, lock.packages.keys().cloned().collect())
+}
+
 /// The project this command runs in: the nearest directory with a `netc.json`.
 fn current_project_root() -> Option<std::path::PathBuf> {
     let dir = std::env::current_dir().ok()?;
     let root = manifest::project_root(&dir);
     root.join("netc.json").is_file().then_some(root)
+}
+
+/// Compares the committed file with this machine's decisions without writing: CI hears about
+/// an approval that was made here and never committed, and a reviewer hears what the file
+/// carries that the machine no longer does.
+fn check_project_approvals(context: &Context, root: &Path) -> Result<u8> {
+    let (missing, extra) = crate::config::project_approvals_differences(context, root)?;
+    if missing.is_empty() && extra.is_empty() {
+        println!(
+            "{} matches this machine's decisions",
+            crate::config::PROJECT_APPROVALS
+        );
+        return Ok(0);
+    }
+    for key in &missing {
+        println!("missing from {}: {key}", crate::config::PROJECT_APPROVALS);
+    }
+    for key in &extra {
+        println!("not a decision here: {key}");
+    }
+    println!(
+        "{}",
+        util::dim("run `netc approve-builds export` to commit the decisions this machine made")
+    );
+    Ok(1)
 }
 
 /// Adopts the project's committed approvals before anything here is decided, so a teammate or
@@ -856,8 +926,14 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             return Ok(0);
         }
         let pending = rows.len();
+        let (direct, pinned) = dependency_depth();
         for (number, key, entry) in &rows {
-            print_decision_row(*number, key, entry);
+            print_decision_row(
+                *number,
+                key,
+                entry,
+                pinned.contains(*key) && !direct.contains(*key),
+            );
         }
         if flags.json {
             // Emit a JSON array of {number, key, status}
@@ -921,12 +997,27 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
         return forget_approvals(context, flags.stale, &approvals, &entries, params.get(1));
     }
     if action == "log" {
+        if flags.prune {
+            let path = crate::audit::log_path(context);
+            let dropped = crate::audit::prune(&path, crate::audit::RUNS_KEPT)?;
+            if dropped == 0 {
+                println!("{}", util::dim("nothing to prune"));
+            } else {
+                println!(
+                    "dropped {dropped} older run(s), keeping the newest {}",
+                    crate::audit::RUNS_KEPT
+                );
+            }
+        }
         return print_executions(context);
     }
     if action == "export" {
         let Some(root) = current_project_root() else {
             bail!("there is no netc.json here: run `netc approve-builds export` inside a project");
         };
+        if flags.check {
+            return check_project_approvals(context, &root);
+        }
         let (path, count) = crate::config::export_project_approvals(context, &root)?;
         println!("Wrote {count} approval(s) to {}", path.display());
         println!(
@@ -935,13 +1026,23 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
         );
         return Ok(0);
     }
+    // `--all` names no entry: it decides every one still pending, so it is handled before an
+    // argument is resolved.
+    if flags.all {
+        if action != "approve" && action != "deny" {
+            bail!(
+                "`--all` decides every pending entry: use `netc approve-builds approve --all` \
+                 or `netc approve-builds deny --all`"
+            );
+        }
+        return decide_every_pending(context, &action, &flags.events);
+    }
     let argument = if params.len() > 1 {
         params[1].clone()
     } else {
         params[0].clone()
-    };
-    // A number, an entry key, or a hand-typed project path all name an entry, so `approve`,
-    // `deny` and `show` agree on what an argument refers to.
+    }; // A number, an entry key, or a hand-typed project path all name an entry, so `approve`,
+       // `deny` and `show` agree on what an argument refers to.
     let key = resolve_approval_key(&entries, &argument)?;
 
     match action.as_str() {
@@ -1000,48 +1101,7 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 let Some(entry) = approvals.get_mut(&key) else {
                     bail!("{key} is not an approval entry");
                 };
-                // Without a pin the approval would cover whatever tarball this version serves
-                // next, which is exactly what an approval is meant to prevent.
-                if decision == crate::config::ApprovalStatus::Approved && entry.integrity.is_empty()
-                {
-                    bail!(
-                        "{key} has no recorded integrity, so approving it would cover any \
-                         tarball published under that version; reinstall it so its bytes can \
-                         be pinned (`netc add --force`), or deny it"
-                    );
-                }
-                if flags.events.is_empty() {
-                    entry.status = decision.clone();
-                    // A whole-entry decision covers every event, so no per-event decision
-                    // survives it in either direction.
-                    entry.events.clear();
-                } else {
-                    for event in &flags.events {
-                        entry.events.insert(event.clone(), decision.clone());
-                    }
-                    // The entry's status is the default every event inherits, so it follows
-                    // the per-event decisions once no event is left undecided: an approval
-                    // with one refusal is still an approved entry for `--check`.
-                    let undecided = entry
-                        .scripts
-                        .keys()
-                        .any(|event| !entry.events.contains_key(event));
-                    if !entry.scripts.is_empty() && !undecided {
-                        let any_approved = entry
-                            .events
-                            .values()
-                            .any(|decision| *decision == crate::config::ApprovalStatus::Approved);
-                        entry.status = if any_approved {
-                            crate::config::ApprovalStatus::Approved
-                        } else {
-                            crate::config::ApprovalStatus::Denied
-                        };
-                    }
-                }
-                if decision == crate::config::ApprovalStatus::Approved {
-                    entry.approved_at = util::now_secs_i64();
-                    pin_decision_to_copy(context, entry, &key)?;
-                }
+                decide_entry(context, entry, &key, &decision, &flags.events)?;
                 Ok(true)
             })?;
             let verb = if decision == crate::config::ApprovalStatus::Approved {
@@ -1057,6 +1117,101 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
         }
         _ => bail!("unknown action {action}, use \"show\", \"approve\", \"deny\" or \"forget\""),
     }
+    Ok(0)
+}
+
+/// Decides one entry: the whole entry, or the events named. Shared by a single decision and by
+/// `--all`, so both write the same fields.
+fn decide_entry(
+    context: &Context,
+    entry: &mut crate::config::ApprovalEntry,
+    key: &str,
+    decision: &crate::config::ApprovalStatus,
+    events: &[String],
+) -> Result<()> {
+    // Without a pin the approval would cover whatever tarball this version serves next, which
+    // is exactly what an approval is meant to prevent.
+    if *decision == crate::config::ApprovalStatus::Approved && entry.integrity.is_empty() {
+        bail!(
+            "{key} has no recorded integrity, so approving it would cover any \
+             tarball published under that version; reinstall it so its bytes can \
+             be pinned (`netc add --force`), or deny it"
+        );
+    }
+    if events.is_empty() {
+        entry.status = decision.clone();
+        // A whole-entry decision covers every event, so no per-event decision survives it in
+        // either direction.
+        entry.events.clear();
+    } else {
+        for event in events {
+            entry.events.insert(event.clone(), decision.clone());
+        }
+        // The entry's status is the default every event inherits, so it follows the per-event
+        // decisions once no event is left undecided: an approval with one refusal is still an
+        // approved entry for `--check`.
+        let undecided = entry
+            .scripts
+            .keys()
+            .any(|event| !entry.events.contains_key(event));
+        if !entry.scripts.is_empty() && !undecided {
+            let any_approved = entry
+                .events
+                .values()
+                .any(|decision| *decision == crate::config::ApprovalStatus::Approved);
+            entry.status = if any_approved {
+                crate::config::ApprovalStatus::Approved
+            } else {
+                crate::config::ApprovalStatus::Denied
+            };
+        }
+    }
+    if *decision == crate::config::ApprovalStatus::Approved {
+        entry.approved_at = util::now_secs_i64();
+        pin_decision_to_copy(context, entry, key)?;
+    }
+    Ok(())
+}
+
+/// Decides every entry that is still pending, so a first install of a real tree takes one
+/// command. Pending is the whole test: an entry already decided, either way, is left alone.
+fn decide_every_pending(context: &Context, action: &str, events: &[String]) -> Result<u8> {
+    // Checked before writing, for the same reason a single decision checks it.
+    for event in events {
+        if !scripts::INSTALL_EVENTS.contains(&event.as_str()) {
+            bail!(
+                "unknown event {event}: the lifecycle events are {}",
+                scripts::INSTALL_EVENTS.join(", ")
+            );
+        }
+    }
+    let decision = if action == "approve" {
+        crate::config::ApprovalStatus::Approved
+    } else {
+        crate::config::ApprovalStatus::Denied
+    };
+    let mut decided = 0;
+    crate::config::update_approvals(context, |approvals| {
+        let keys: Vec<String> = approvals
+            .iter()
+            .filter(|(_, entry)| entry.status == crate::config::ApprovalStatus::Pending)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            let Some(entry) = approvals.get_mut(key) else {
+                continue;
+            };
+            decide_entry(context, entry, key, &decision, events)?;
+            decided += 1;
+        }
+        Ok(!keys.is_empty())
+    })?;
+    let verb = if action == "approve" {
+        "Approved"
+    } else {
+        "Denied"
+    };
+    println!("{verb} {decided} pending entries");
     Ok(0)
 }
 
@@ -1187,6 +1342,41 @@ fn command_doctor(context: &Context) -> Result<u8> {
         installed.len(),
         util::human_bytes(total)
     );
+
+    // The approvals that gate builds here, and the file a project commits.
+    match crate::config::load_approvals_or_error(context) {
+        Err(error) => println!(
+            "{:<14} {} {error}",
+            "approvals",
+            util::yellow("unreadable:")
+        ),
+        Ok(approvals) => {
+            println!("{:<14} {} entries", "approvals", approvals.len());
+            let stored: std::collections::BTreeSet<String> = installed
+                .iter()
+                .map(|meta| format!("{}@{}", meta.name, meta.version))
+                .collect();
+            for (key, entry) in &approvals {
+                if entry.project || stored.contains(key) {
+                    continue;
+                }
+                println!("  {key} {}", util::dim("is not in the store"));
+            }
+            if let Some(root) = current_project_root() {
+                match crate::config::project_approvals_differences(context, &root) {
+                    Ok((missing, extra)) if missing.is_empty() && extra.is_empty() => {}
+                    Ok((missing, extra)) => println!(
+                        "{:<14} {} is out of date for {} entr(ies); run `netc approve-builds \
+                         export`",
+                        "approvals file",
+                        crate::config::PROJECT_APPROVALS,
+                        missing.len() + extra.len()
+                    ),
+                    Err(error) => println!("{:<14} {error}", "approvals file"),
+                }
+            }
+        }
+    }
 
     let probe = context.tmp_dir.join("link-probe");
     let _ = util::remove_path(&probe);

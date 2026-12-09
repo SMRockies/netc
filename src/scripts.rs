@@ -14,9 +14,11 @@
 //! The store records whether the scripts ran (`scripts_run` in the entry metadata), so
 //! an entry whose scripts were skipped is completed later instead of downloaded again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context as _, Result};
 use serde::Deserialize;
@@ -82,7 +84,7 @@ fn record(
     key: &str,
     event: &str,
     scripts: &BTreeMap<String, String>,
-    status: &std::process::ExitStatus,
+    outcome: &RunOutcome,
 ) {
     let Some(context) = context else {
         return;
@@ -92,8 +94,14 @@ fn record(
         key: key.to_string(),
         event: event.to_string(),
         scripts: scripts_fingerprint(scripts),
-        ok: status.success(),
-        code: status.code(),
+        ok: outcome.status.success(),
+        code: outcome.status.code(),
+        // A run that worked says nothing; the lines matter only when it stopped.
+        output: if outcome.status.success() {
+            Vec::new()
+        } else {
+            outcome.output.clone()
+        },
     };
     if let Err(error) = crate::audit::append(&crate::audit::log_path(context), &execution) {
         eprintln!(
@@ -134,9 +142,9 @@ pub fn run_install_scripts(
     let key = format!("{name}@{version}");
     let mut ran = Vec::new();
     for (event, script) in events {
-        let status = run_event(dir, name, version, event, script, extra_bins)?;
-        record(context, &key, event, scripts, &status);
-        check_status(name, version, event, &status)?;
+        let outcome = run_event(dir, name, version, event, script, extra_bins)?;
+        record(context, &key, event, scripts, &outcome);
+        check_status(name, version, event, &outcome.status)?;
         ran.push(*event);
     }
     Ok(ran)
@@ -159,17 +167,68 @@ pub fn run_project_scripts(
     else {
         return Ok(false);
     };
-    let status = run_event(dir, name, version, event, script, extra_bins)?;
+    let outcome = run_event(dir, name, version, event, script, extra_bins)?;
     // A project entry is keyed by its path, which is what a decision names.
     record(
         context,
         &crate::config::project_key(dir),
         event,
         scripts,
-        &status,
+        &outcome,
     );
-    check_status(name, version, event, &status)?;
+    check_status(name, version, event, &outcome.status)?;
     Ok(true)
+}
+
+/// How many lines of a failed run the execution log keeps: enough to say why it stopped.
+const OUTPUT_LINES_KEPT: usize = 5;
+
+/// How an event ended, and the last lines it wrote.
+struct RunOutcome {
+    status: std::process::ExitStatus,
+    output: Vec<String>,
+}
+
+/// Copies one of the child's streams to ours as it arrives, and keeps the last few lines. Echoing
+/// while the run goes keeps a long build's progress visible, and the tail is what a failure needs
+/// recorded.
+fn pump<R: std::io::Read + Send + 'static>(
+    stream: R,
+    to_stdout: bool,
+    tail: Arc<Mutex<VecDeque<String>>>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if to_stdout {
+                        let mut out = std::io::stdout();
+                        let _ = out.write_all(line.as_bytes());
+                        let _ = out.flush();
+                    } else {
+                        let mut err = std::io::stderr();
+                        let _ = err.write_all(line.as_bytes());
+                        let _ = err.flush();
+                    }
+                    let kept = line.trim_end_matches(['\r', '\n']).to_string();
+                    if kept.trim().is_empty() {
+                        continue;
+                    }
+                    if let Ok(mut tail) = tail.lock() {
+                        if tail.len() == OUTPUT_LINES_KEPT {
+                            tail.pop_front();
+                        }
+                        tail.push_back(kept);
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 fn run_event(
@@ -179,7 +238,7 @@ fn run_event(
     event: &str,
     script: &str,
     extra_bins: &[PathBuf],
-) -> Result<std::process::ExitStatus> {
+) -> Result<RunOutcome> {
     let mut path_entries = vec![dir.join("node_modules").join(".bin")];
     for bin in extra_bins {
         if !path_entries.contains(bin) {
@@ -200,9 +259,29 @@ fn run_event(
         .env("npm_config_user_agent", USER_AGENT)
         .env("INIT_CWD", &init_cwd)
         .env("PATH", util::prepend_path(&path_entries));
-    command
-        .status()
-        .with_context(|| format!("running {event} for {name}@{version}"))
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = command
+        .spawn()
+        .with_context(|| format!("running {event} for {name}@{version}"))?;
+    let tail = Arc::new(Mutex::new(VecDeque::new()));
+    let mut pumps = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        pumps.push(pump(stdout, true, Arc::clone(&tail)));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        pumps.push(pump(stderr, false, Arc::clone(&tail)));
+    }
+    let status = child
+        .wait()
+        .with_context(|| format!("waiting for {event} of {name}@{version}"))?;
+    for reader in pumps {
+        let _ = reader.join();
+    }
+    let output = tail
+        .lock()
+        .map(|tail| tail.iter().cloned().collect())
+        .unwrap_or_default();
+    Ok(RunOutcome { status, output })
 }
 
 /// The shell npm uses: `cmd /S /C` on Windows, `sh -c` elsewhere.

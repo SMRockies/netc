@@ -30,7 +30,13 @@ pub struct Execution {
     /// The shell's exit code, when it exited rather than being terminated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<i32>,
+    /// The last lines a failed run wrote, so the log can say why it stopped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub output: Vec<String>,
 }
+
+/// How many runs `approve-builds log --prune` keeps: the newest ones.
+pub const RUNS_KEPT: usize = 200;
 
 /// The log a context writes to.
 pub fn log_path(context: &crate::config::Context) -> PathBuf {
@@ -53,6 +59,33 @@ pub fn append(path: &Path, execution: &Execution) -> Result<()> {
     file.write_all(line.as_bytes())
         .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
+}
+
+/// Keeps only the newest `keep` lines and returns how many were dropped. The file is replaced
+/// through a temporary copy, so a reader never sees a half-written log.
+pub fn prune(path: &Path, keep: usize) -> Result<usize> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+    };
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    let dropped = lines.len().saturating_sub(keep);
+    if dropped == 0 {
+        return Ok(0);
+    }
+    let mut kept = String::new();
+    for line in &lines[dropped..] {
+        kept.push_str(line);
+        kept.push('\n');
+    }
+    let temporary = path.with_extension("log.tmp");
+    fs::write(&temporary, kept).with_context(|| format!("writing {}", temporary.display()))?;
+    fs::rename(&temporary, path).with_context(|| format!("replacing {}", path.display()))?;
+    Ok(dropped)
 }
 
 /// Everything the log holds, oldest first, and how many lines could not be read.
@@ -114,6 +147,7 @@ mod tests {
             scripts: "a".repeat(64),
             ok,
             code: Some(if ok { 0 } else { 1 }),
+            output: Vec::new(),
         }
     }
 

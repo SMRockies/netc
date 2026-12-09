@@ -286,7 +286,7 @@ pub fn approval_key(name: &str, version: &str) -> String {
 pub const PROJECT_APPROVALS: &str = "netc.approvals.json";
 
 /// One package a project says it trusts: the tarball it pinned, and the scripts it saw.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ProjectApproval {
     pub integrity: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -294,6 +294,10 @@ pub struct ProjectApproval {
     /// Events this project decided one way while the entry as a whole says another.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, ApprovalStatus>,
+    /// The whole-entry decision, for the project's own scripts: a package approval is always
+    /// an approval, so only this section carries one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<ApprovalStatus>,
 }
 
 /// A project's committed decisions, reviewed like any other file in the repository.
@@ -303,6 +307,11 @@ pub struct ProjectApprovals {
     pub version: u32,
     #[serde(default)]
     pub approvals: BTreeMap<String, ProjectApproval>,
+    /// Decisions about the project's own `netc.json` scripts, keyed by `name@version` so the
+    /// decision belongs to the repository rather than to one machine's path. The integrity is
+    /// the fingerprint of the scripts, so an edited body does not carry the decision.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectApproval>,
 }
 
 impl Default for ProjectApprovals {
@@ -310,6 +319,7 @@ impl Default for ProjectApprovals {
         Self {
             version: 1,
             approvals: BTreeMap::new(),
+            projects: BTreeMap::new(),
         }
     }
 }
@@ -367,9 +377,102 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
             }
             adopted += 1;
         }
+        // The project's own decision, when the repository's copy of the scripts is the one on
+        // disk: an edited body moves the fingerprint and needs a new decision.
+        if adopt_project_entry(approvals, project_root, &file)? {
+            adopted += 1;
+        }
         Ok(adopted > 0)
     })?;
     Ok(adopted)
+}
+
+/// Takes the project's own committed decision into the device's approvals, for the events
+/// this machine has not decided. A local decision wins, in either direction.
+fn adopt_project_entry(
+    approvals: &mut BTreeMap<String, ApprovalEntry>,
+    project_root: &Path,
+    file: &ProjectApprovals,
+) -> Result<bool> {
+    let Some(project) = crate::manifest::load(project_root)? else {
+        return Ok(false);
+    };
+    let hash = project_scripts_hash(&project);
+    let Some(carried) = file
+        .projects
+        .get(&format!("{}@{}", project.name, project.version))
+    else {
+        return Ok(false);
+    };
+    if carried.integrity != hash {
+        return Ok(false);
+    }
+    let key = project_key(project_root);
+    let changed = match approvals.get_mut(&key) {
+        Some(entry) => {
+            // Only the events this machine left undecided are taken: a refusal made here
+            // stays a refusal, whatever the repository says.
+            let mut adopted_events = false;
+            for (event, decision) in &carried.events {
+                if entry.events.contains_key(event) {
+                    continue;
+                }
+                entry.events.insert(event.clone(), decision.clone());
+                adopted_events = true;
+            }
+            let scripts_missing = entry.scripts.is_empty() && !carried.scripts.is_empty();
+            if scripts_missing {
+                entry.scripts = carried.scripts.clone();
+            }
+            if entry.status == ApprovalStatus::Pending {
+                if !entry.events.is_empty() {
+                    entry.status = status_from_events(&entry.events);
+                } else if let Some(status) = &carried.status {
+                    entry.status = status.clone();
+                }
+            }
+            if entry.integrity != hash {
+                entry.integrity = hash;
+            }
+            if adopted_events || scripts_missing {
+                entry.approved_at = util::now_secs_i64();
+            }
+            adopted_events || scripts_missing
+        }
+        None => {
+            let status = carried
+                .status
+                .clone()
+                .unwrap_or_else(|| status_from_events(&carried.events));
+            approvals.insert(
+                key,
+                ApprovalEntry {
+                    integrity: hash,
+                    status,
+                    approved_at: util::now_secs_i64(),
+                    project: true,
+                    scripts: carried.scripts.clone(),
+                    tree: String::new(),
+                    events: carried.events.clone(),
+                },
+            );
+            true
+        }
+    };
+    Ok(changed)
+}
+
+/// The entry status that the per-event decisions imply: an approval with one refusal is still
+/// an approved entry, which is the same rule a decision made here follows.
+fn status_from_events(events: &BTreeMap<String, ApprovalStatus>) -> ApprovalStatus {
+    if events
+        .values()
+        .any(|decision| *decision == ApprovalStatus::Approved)
+    {
+        ApprovalStatus::Approved
+    } else {
+        ApprovalStatus::Denied
+    }
 }
 
 /// Packages this machine has approved that the project's committed file does not carry, or
@@ -413,37 +516,108 @@ pub fn export_project_approvals(
     context: &Context,
     project_root: &Path,
 ) -> Result<(PathBuf, usize)> {
-    let Some(lock) = crate::manifest::load_lock(project_root)? else {
+    if crate::manifest::load_lock(project_root)?.is_none() {
         bail!(
             "{} is missing: run `netc install` so the project's packages are pinned, then \
              export again",
             crate::manifest::lock_path(project_root).display()
         );
     };
-    let approvals = load_approvals(context);
-    let mut file = ProjectApprovals::default();
-    for key in lock.packages.keys() {
-        let Some(entry) = approvals.get(key) else {
-            continue;
-        };
-        if entry.project || entry.status != ApprovalStatus::Approved || entry.integrity.is_empty() {
-            continue;
-        }
-        file.approvals.insert(
-            key.clone(),
-            ProjectApproval {
-                integrity: entry.integrity.clone(),
-                scripts: entry.scripts.clone(),
-                events: entry.events.clone(),
-            },
-        );
-    }
-    if file.approvals.is_empty() {
+    let file = project_approvals_to_export(context, project_root)?;
+    let count = file.approvals.len() + file.projects.len();
+    if count == 0 {
         bail!("nothing to export: no package the lockfile pins has an approved build");
     }
     let path = project_approvals_path(project_root);
     util::write_json(&path, &file)?;
-    Ok((path, file.approvals.len()))
+    Ok((path, count))
+}
+
+/// The decisions `export` would write, without writing them: the approved packages the
+/// lockfile pins, and the project's own scripts under `name@version`.
+pub fn project_approvals_to_export(
+    context: &Context,
+    project_root: &Path,
+) -> Result<ProjectApprovals> {
+    let approvals = load_approvals(context);
+    let mut file = ProjectApprovals::default();
+    if let Some(lock) = crate::manifest::load_lock(project_root)? {
+        for key in lock.packages.keys() {
+            let Some(entry) = approvals.get(key) else {
+                continue;
+            };
+            if entry.project
+                || entry.status != ApprovalStatus::Approved
+                || entry.integrity.is_empty()
+            {
+                continue;
+            }
+            file.approvals.insert(
+                key.clone(),
+                ProjectApproval {
+                    integrity: entry.integrity.clone(),
+                    scripts: entry.scripts.clone(),
+                    events: entry.events.clone(),
+                    status: None,
+                },
+            );
+        }
+    }
+    if let Some(project) = crate::manifest::load(project_root)? {
+        let hash = project_scripts_hash(&project);
+        if let Some(entry) = approvals.get(&project_key(project_root)) {
+            // The device's decision is the one that travels; the fingerprint says which copy
+            // of the scripts it was made about.
+            if entry.integrity == hash
+                && (entry.status != ApprovalStatus::Pending || !entry.events.is_empty())
+            {
+                file.projects.insert(
+                    format!("{}@{}", project.name, project.version),
+                    ProjectApproval {
+                        integrity: hash,
+                        scripts: project_scripts_snapshot(&project),
+                        events: entry.events.clone(),
+                        status: Some(entry.status.clone()),
+                    },
+                );
+            }
+        }
+    }
+    Ok(file)
+}
+
+/// How the committed file and this machine disagree: decisions this machine made that the
+/// file does not carry, and entries the file carries that are no longer a decision here.
+pub fn project_approvals_differences(
+    context: &Context,
+    project_root: &Path,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let desired = project_approvals_to_export(context, project_root)?;
+    let path = project_approvals_path(project_root);
+    let carried = util::read_json_opt::<ProjectApprovals>(&path)?.unwrap_or_default();
+    let mut missing: Vec<String> = Vec::new();
+    let mut extra: Vec<String> = Vec::new();
+    for (key, approval) in &desired.approvals {
+        if carried.approvals.get(key) != Some(approval) {
+            missing.push(key.clone());
+        }
+    }
+    for key in carried.approvals.keys() {
+        if desired.approvals.get(key) != carried.approvals.get(key) {
+            extra.push(key.clone());
+        }
+    }
+    for (key, approval) in &desired.projects {
+        if carried.projects.get(key) != Some(approval) && !missing.contains(key) {
+            missing.push(key.clone());
+        }
+    }
+    for key in carried.projects.keys() {
+        if desired.projects.get(key) != carried.projects.get(key) && !extra.contains(key) {
+            extra.push(key.clone());
+        }
+    }
+    Ok((missing, extra))
 }
 
 /// What a store entry held when its decision was recorded: the scripts that would run and a
@@ -701,6 +875,11 @@ pub fn project_event_decisions(
     project_root: &Path,
     project: &Manifest,
 ) -> BTreeMap<String, ApprovalStatus> {
+    // The repository's own decision is adopted before the gate reads anything, so a clone or
+    // a CI checkout starts from the decision committed with the project.
+    if let Err(error) = apply_project_approvals(context, project_root) {
+        eprintln!("{} {error}", crate::util::yellow("netc: warn:"));
+    }
     let hash = project_scripts_hash(project);
     let entry = load_approvals(context).remove(&project_key(project_root));
     let covers = entry.as_ref().is_some_and(|entry| entry.integrity == hash);
@@ -1333,9 +1512,10 @@ mod tests {
                 ProjectApproval {
                     integrity: "sha512-a".to_string(),
                     scripts: BTreeMap::from([("install".to_string(), "echo built".to_string())]),
-                    events: BTreeMap::new(),
+                    ..ProjectApproval::default()
                 },
             )]),
+            ..ProjectApprovals::default()
         };
         util::write_json(&project_approvals_path(&project), &file).unwrap();
 
@@ -1360,10 +1540,10 @@ mod tests {
                 "other@1.0.0".to_string(),
                 ProjectApproval {
                     integrity: String::new(),
-                    scripts: BTreeMap::new(),
-                    events: BTreeMap::new(),
+                    ..ProjectApproval::default()
                 },
             )]),
+            ..ProjectApprovals::default()
         };
         util::write_json(&project_approvals_path(&project), &unpinned).unwrap();
         assert_eq!(apply_project_approvals(&context, &project).unwrap(), 0);
@@ -1423,7 +1603,7 @@ mod tests {
             ProjectApproval {
                 integrity: "sha512-a".to_string(),
                 scripts: scripts.clone(),
-                events: BTreeMap::new(),
+                ..ProjectApproval::default()
             },
         );
         util::write_json(&project_approvals_path(&project), &file).unwrap();
@@ -1437,7 +1617,7 @@ mod tests {
             ProjectApproval {
                 integrity: "sha512-b".to_string(),
                 scripts: scripts.clone(),
-                events: BTreeMap::new(),
+                ..ProjectApproval::default()
             },
         );
         util::write_json(&project_approvals_path(&project), &file).unwrap();

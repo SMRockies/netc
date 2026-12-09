@@ -117,6 +117,16 @@ impl FakeRegistry {
         )])
     }
 
+    /// One package whose approved install script prints noise and then fails, so a test can
+    /// check that the log keeps the last lines a failed run wrote. The exit code is 3 so it is
+    /// not confused with the 1 of a plain failure.
+    pub fn start_with_noisy_failure() -> Self {
+        Self::serve(vec![(
+            "1.0.0",
+            r#"{"name":"demo","version":"1.0.0","main":"index.js","scripts":{"install":"echo noise & echo boom & exit 3"}}"#,
+        )])
+    }
+
     /// One package whose approved install script fails, so a run can end badly on purpose.
     pub fn start_with_failing_script() -> Self {
         Self::serve(vec![(
