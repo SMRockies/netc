@@ -8,6 +8,9 @@
   event is a decision and does not fail the run. The default stays a warning.
   `--ignore-scripts` cannot be paired with it: that flag skips every script, so the
   pair is refused instead of passing with nothing run.
+- **Rebuild after a Node upgrade.** A store entry records the Node major that built it. A
+  later install under another major marks the build stale and runs its approved events
+  again, because native code is tied to the runtime that produced it.
 - **Check the committed approvals.** `netc approve-builds export --check` exits non-zero
   and names the entries when `netc.approvals.json` differs from this machine's decisions, so
   CI catches an approval that was never committed. It writes nothing.

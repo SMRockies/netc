@@ -67,6 +67,11 @@ pub struct PackageMeta {
     /// handling; it is completed the first time it is used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<BTreeMap<String, String>>,
+    /// The Node major that built this entry. Native code is tied to the runtime that
+    /// produced it, so another major marks the build stale. `None` on entries written
+    /// before majors were recorded, which are left alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
     #[serde(default)]
     pub installed_at: String,
 }
@@ -85,9 +90,59 @@ impl PackageMeta {
             scripts_run: true,
             ran: None,
             peers: Some(BTreeMap::new()),
+            node: None,
             installed_at: util::now_secs_string(),
         }
     }
+}
+
+/// The major of the Node that builds on this device, from `node --version` (`v24.14.1` →
+/// `24`). Asked once per run: one process cannot install under two Nodes.
+///
+/// `NETC_NODE_MAJOR` overrides the answer. A test sets it: proving a rebuild needs two Node
+/// versions, which a test machine does not have.
+pub fn node_major() -> Option<String> {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| {
+            if let Some(major) = std::env::var_os("NETC_NODE_MAJOR") {
+                let major = major.to_string_lossy().trim().to_string();
+                return (!major.is_empty()).then_some(major);
+            }
+            let output = std::process::Command::new("node")
+                .arg("--version")
+                .output()
+                .ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            node_major_of(&String::from_utf8_lossy(&output.stdout))
+        })
+        .clone()
+}
+
+/// `v24.14.1` → `24`; `None` when the text does not name a version.
+fn node_major_of(text: &str) -> Option<String> {
+    let major: String = text
+        .trim()
+        .trim_start_matches('v')
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (!major.is_empty()).then_some(major)
+}
+
+/// The major that built this entry, when it is not the one running now. Only an entry that
+/// ran its events is judged: one with no gated scripts has nothing to rebuild, and one
+/// written before majors were recorded says nothing about the runtime.
+fn stale_node_major(meta: &PackageMeta) -> Option<String> {
+    let built_with = meta.node.as_deref()?;
+    if !meta.scripts_run || scripts::install_events(&meta.scripts).is_empty() {
+        return None;
+    }
+    // No Node to ask leaves the entry alone, rather than rebuilding it on every install.
+    let current = node_major()?;
+    (current != built_with).then(|| built_with.to_string())
 }
 
 #[derive(Debug, Clone)]
@@ -304,6 +359,19 @@ pub fn ensure_package(
             // Skipped inside an ancestor chain so a peer cycle cannot recurse.
             if meta.peers.is_none() && !options.ancestors.contains(&key) {
                 meta = complete_peers(context, name, version, &dir, &meta, options)?;
+            }
+            // A native build belongs to the runtime that made it. An entry built by another
+            // Node major is stale: its approved events run again under this one.
+            if let Some(built_with) = stale_node_major(&meta) {
+                meta.scripts_run = false;
+                meta.ran = Some(Vec::new());
+                write_meta(context, &dir, &meta)?;
+                let current = node_major().unwrap_or_else(|| "another".to_string());
+                eprintln!(
+                    "{} {key} was built with Node {built_with} but this machine runs Node \
+                     {current}, so its build is stale",
+                    util::yellow("netc: note:")
+                );
             }
             // A finished entry still needs a look when a decision arrived for an event that
             // has not run: the marker alone says which events are done.
@@ -633,6 +701,7 @@ fn install_package(
         scripts_run: complete,
         ran: Some(ran.into_iter().collect()),
         peers: Some(installed_peers),
+        node: node_major(),
         installed_at: util::now_secs_string(),
     };
 
@@ -682,6 +751,7 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
     meta.scripts = scripts::package_scripts(dir)?;
     if scripts::install_events(&meta.scripts).is_empty() {
         meta.scripts_run = true;
+        meta.node = node_major();
         return write_meta(context, dir, meta);
     }
     // The tree digest is the last check before running, which is why this happens under the
@@ -737,6 +807,8 @@ fn run_scripts_if_needed(context: &Context, dir: &Path, meta: &mut PackageMeta) 
         &decisions,
         &done,
     );
+    // The runtime that built this copy, so a later major can mark it stale.
+    meta.node = node_major();
     write_meta(context, dir, meta)
 }
 
@@ -1188,6 +1260,15 @@ mod tests {
 
     fn temp_path(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("netc-staging-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn a_node_version_names_its_major() {
+        assert_eq!(node_major_of("v24.14.1"), Some("24".to_string()));
+        assert_eq!(node_major_of("v8.17.0\n"), Some("8".to_string()));
+        assert_eq!(node_major_of("22"), Some("22".to_string()));
+        assert_eq!(node_major_of(""), None);
+        assert_eq!(node_major_of("command not found"), None);
     }
 
     #[test]
