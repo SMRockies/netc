@@ -914,6 +914,31 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
         // `--check` is the same view CI needs, with the pending count as an exit status.
         let pending_only = flags.pending || flags.check;
         let rows = listing_rows(&entries, pending_only);
+        // `--json` is the whole of stdout: the array and nothing else, so a script can pipe it
+        // into `jq` without skipping a table that came first.
+        if flags.json {
+            let items: Vec<serde_json::Value> = rows
+                .iter()
+                .map(|(number, key, entry)| {
+                    serde_json::json!({
+                        "number": number,
+                        "key": key,
+                        "status": decision_word(&entry.status),
+                    })
+                })
+                .collect();
+            println!("{}", serde_json::to_string(&items)?);
+            // A pipe must not report success while a decision is pending.
+            if flags.check && !rows.is_empty() {
+                eprintln!(
+                    "{} {} build(s) need approval (run `netc approve-builds`)",
+                    util::yellow("netc:"),
+                    rows.len()
+                );
+                return Ok(1);
+            }
+            return Ok(0);
+        }
         if rows.is_empty() {
             println!(
                 "{}",
@@ -934,26 +959,6 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
                 entry,
                 pinned.contains(*key) && !direct.contains(*key),
             );
-        }
-        if flags.json {
-            // Emit a JSON array of {number, key, status}
-            let items: Vec<serde_json::Value> = rows
-                .iter()
-                .map(|(number, key, entry)| {
-                    let status = match entry.status {
-                        crate::config::ApprovalStatus::Pending => "pending",
-                        crate::config::ApprovalStatus::Denied => "denied",
-                        crate::config::ApprovalStatus::Approved => "approved",
-                    };
-                    serde_json::json!({
-                        "number": number,
-                        "key": key,
-                        "status": status
-                    })
-                })
-                .collect();
-            println!("{}", serde_json::to_string(&items).unwrap());
-            return Ok(0);
         }
         if let Some(days) = flags.expire {
             let now_secs = std::time::SystemTime::now()
@@ -1585,7 +1590,7 @@ OPTIONS
                    export, when netc.approvals.json differs from this machine
       --all        with approve-builds approve/deny, decide every pending entry
       --prune      with approve-builds log, keep only the newest 200 runs
-      --json       with approve-builds, also print the rows as JSON `[{{number,key,status}}]`
+      --json       with approve-builds, print only the rows as JSON `[{{number,key,status}}]`
       --expire <days>  with approve-builds, file approvals older than N days back to pending
       --stale      with approve-builds forget, drop every entry nothing refers to
       --event <n>  with approve-builds approve/deny, decide one event (repeatable)

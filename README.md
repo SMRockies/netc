@@ -122,7 +122,7 @@ Windows, in PowerShell:
 | `netc list -g` / `netc remove -g <pkg>` | manage global tools |
 | `netc store path\|list\|prune\|verify` | inspect the store; `prune` drops dead records and reports unreferenced entries, `verify` reports entries that changed since their decision |
 | `netc doctor` | store size, link support, PATH status |
-| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve` and `deny` take `--event <name>` to decide one lifecycle event; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit, and `export --check` exits non-zero when that file and this machine disagree; `approve --all` and `deny --all` decide every pending entry at once; `log` lists what has actually run, and `log --prune` keeps only the newest 200 runs; `--json` prints the rows as `[{number,key,status}]` for a script to read; `--expire <days>` files approvals older than that back to pending; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
+| `netc approve-builds [--pending] [--check]` | list recorded decisions; `--pending` hides decided ones; `--check` exits non-zero while anything is pending; `approve` and `deny` take `--event <name>` to decide one lifecycle event; `approve`, `deny` and `show` take a list number, an entry key, or a project path; `show` also prints the scripts an entry would run; `export` writes `netc.approvals.json` for the project to commit, and `export --check` exits non-zero when that file and this machine disagree; `approve --all` and `deny --all` decide every pending entry at once; `log` lists what has actually run, and `log --prune` keeps only the newest 200 runs; `--json` prints only the rows, as `[{number,key,status}]`, for a script to pipe into `jq`; `--expire <days>` files approvals older than that back to pending; `forget` drops an entry, or with `--stale` every entry nothing on the device still refers to |
 
 Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <dir>`,
 `--registry <url>`.
@@ -295,9 +295,17 @@ scripts stay skipped until someone decides again, so an old decision does not st
 for ever. An entry with no recorded date is left alone, and `--check` fails until the entries
 are decided again.
 
-`netc approve-builds --json` also prints the listing as a JSON array of
-`{"number", "key", "status"}` rows, so a script can read a number to pass to `approve` or
-`deny` without parsing the table.
+`netc approve-builds --json` prints the listing as a JSON array of
+`{"number", "key", "status"}` rows and nothing else, so it can go straight into `jq`:
+
+```console
+netc approve-builds --json | jq -r '.[] | select(.status == "pending") | .key'
+netc approve-builds --json | jq '. | length'   # 0 when nothing is recorded
+```
+
+Each row's `number` is the one `approve` and `deny` take, so a script can pick an entry
+without parsing the table. A pending decision still exits 1 when `--json` is used with
+`--check`, and the count goes to stderr, so the array on stdout stays clean.
 
 `netc approve-builds --check` prints the pending rows and exits 1, so a CI step can refuse a
 build that would otherwise skip scripts silently. It reads the same file every other command
