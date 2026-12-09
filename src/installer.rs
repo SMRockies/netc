@@ -229,6 +229,9 @@ pub fn install_project(context: &Context, dir: &Path, copy: bool) -> Result<Vec<
     let lock = manifest::load_lock(dir)?;
     let mut state = manifest::load_state(dir)?;
     fs::create_dir_all(dir.join("node_modules"))?;
+    // Before any project script runs: a project on removable media can have its `node_modules`
+    // edited between installs, and the approved `preinstall` must not run against it.
+    verify_project_links(context, dir, lock.as_ref(), &mut state);
     run_project_event(context, dir, &project, "preinstall")?;
 
     let locked_versions: BTreeMap<String, String> = lock
@@ -302,6 +305,51 @@ pub fn install_project(context: &Context, dir: &Path, copy: bool) -> Result<Vec<
     record_project(context, dir, &lockfile);
     run_project_event(context, dir, &project, "postinstall")?;
     Ok(roots)
+}
+
+/// Rebuilds any link that does not resolve into the store copy, and says which one it was, so
+/// an edited drive cannot redirect resolution quietly. A project linked with `--copy` holds a
+/// copy by design, so its paths are left alone.
+fn verify_project_links(
+    context: &Context,
+    dir: &Path,
+    lock: Option<&Lockfile>,
+    state: &mut ProjectState,
+) {
+    let pinned: BTreeMap<String, String> = lock
+        .and_then(|lock| lock.importers.get("."))
+        .map(|importer| {
+            let mut versions = importer.dependencies.clone();
+            versions.extend(importer.dev_dependencies.clone());
+            versions
+        })
+        .unwrap_or_default();
+    for (name, record) in state.links.iter_mut() {
+        // The lockfile is the pin; the drive's own record is only a hint.
+        if let Some(version) = pinned.get(name) {
+            record.version = version.clone();
+        }
+        if record.mode == link::LinkMode::Copy.as_str() {
+            continue;
+        }
+        let expected = store::package_dir(context, name, &record.version);
+        let path = dir
+            .join("node_modules")
+            .join(name.split('/').collect::<PathBuf>());
+        let resolves = expected.is_dir()
+            && fs::canonicalize(&path)
+                .ok()
+                .zip(fs::canonicalize(&expected).ok())
+                .is_some_and(|(actual, wanted)| actual == wanted);
+        if !resolves {
+            eprintln!(
+                "{} {name} did not point at the store copy; the link is rebuilt before any \
+                 script runs",
+                util::yellow("netc: warn:")
+            );
+            let _ = util::remove_path(&path);
+        }
+    }
 }
 
 /// Runs a project-level lifecycle event (`preinstall`/`postinstall`) from netc.json. The

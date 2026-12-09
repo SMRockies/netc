@@ -1191,6 +1191,11 @@ fn decide_entry(
     }
     if *decision == crate::config::ApprovalStatus::Approved {
         entry.approved_at = util::now_secs_i64();
+        // A project decision binds to the drive it was made on: another stick at the same
+        // path must ask again.
+        if entry.project {
+            entry.volume = crate::volume::of(Path::new(key)).map(|volume| volume.id);
+        }
         pin_decision_to_copy(context, entry, key)?;
     }
     Ok(())
@@ -1433,6 +1438,15 @@ fn command_doctor(context: &Context) -> Result<u8> {
 
     let project = project_dir();
     println!("{:<14} {}", "project", project.display());
+    if crate::volume::is_removable(&project) {
+        println!(
+            "  {}",
+            util::yellow(
+                "removable media: a script approval is bound to this drive, and a committed \
+                 file here is not adopted"
+            )
+        );
+    }
 
     let path_value = std::env::var_os("PATH").unwrap_or_default();
     let on_path = std::env::split_paths(&path_value).any(|entry| entry == context.bin_dir);
@@ -1666,6 +1680,7 @@ mod tests {
             scripts: Default::default(),
             tree: String::new(),
             events: Default::default(),
+            volume: None,
         }
     }
 

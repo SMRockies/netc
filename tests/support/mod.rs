@@ -262,6 +262,22 @@ pub fn netc_with_node_major(
         .expect("running the netc binary")
 }
 
+/// Runs the binary offline with extra environment, so a test can place the project on a drive
+/// of its own without a second drive.
+pub fn netc_offline_with(
+    home: &Path,
+    project: &Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Output {
+    let mut command = command(home, project, args);
+    command.arg("--offline");
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.output().expect("running the netc binary")
+}
+
 /// Runs the binary offline with the Node major it should believe it runs under, so a stale
 /// build can be tested on a machine that has one Node.
 pub fn netc_offline_with_node_major(

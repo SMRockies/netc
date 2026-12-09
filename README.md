@@ -129,7 +129,8 @@ Global options: `--offline`, `--force`, `--copy`, `--ignore-scripts`, `--home <d
 Environment variables: `NETC_HOME`, `NETC_REGISTRY`, `NETC_OFFLINE`,
 `NETC_LIBC` (`glibc` or `musl`, overrides libc detection on Linux),
 `NETC_NODE_MAJOR` (the Node major netc records for a build; a test uses it so a rebuild can
-be checked on a machine with one Node).
+be checked on a machine with one Node), `NETC_VOLUME_ID` and `NETC_VOLUME_REMOVABLE` (the drive
+netc believes a project is on; tests use them, because a test machine has one drive).
 
 ## On-disk layout
 
@@ -273,6 +274,26 @@ matches what this machine has approved — that is when `export` needs running a
 file with this machine and exits non-zero when they differ, naming each entry that is missing
 from the file or that the file carries but this machine no longer decides. It writes nothing,
 so a CI step can gate on it before an install.
+
+## Projects on a removable drive
+
+The store stays on the local disk. A project on a USB stick is linked to packages that were
+downloaded and checked on this machine, so the stick never supplies the package code. The
+project's own scripts are different: they run from the stick, with your permissions.
+
+* A project's script approval is bound to the drive it was decided on, not only to the path.
+  Another stick mounted at `E:` does not inherit the decision, and its scripts stay skipped
+  until you approve them on that drive. An approval recorded before netc 0.4.0 carries no drive
+  and no longer counts, so those projects ask once more.
+* A committed `netc.approvals.json` on removable media is not adopted for the project's own
+  scripts. The file is code from that drive, so this device decides.
+* Before any project script runs, netc checks that each `node_modules/<name>` still resolves
+  into the store copy and relinks it if it does not, naming the one it rebuilt. A `--copy`
+  project holds copies by design and is left alone.
+* `netc doctor` says when the current project is on removable media.
+* The project's own `node_modules/.bin` stays on the `PATH` of its scripts, because that is
+  where the project's tools live. Those scripts are bound to the drive, so the decision covers
+  it.
 
 That is the part worth being careful about: a committed file makes a build run without anyone
 at the keyboard agreeing to it. Treat it like any other code that runs on your machine — read

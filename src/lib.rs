@@ -31,6 +31,7 @@ pub mod scripts;
 pub mod shim;
 pub mod store;
 pub mod util;
+pub mod volume;
 
 pub use config::Context;
 pub use installer::{add_global, add_packages, install_project, remove_global, remove_packages};

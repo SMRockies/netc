@@ -366,6 +366,7 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
                     entry.integrity = approval.integrity.clone();
                     entry.status = ApprovalStatus::Approved;
                     entry.approved_at = util::now_secs_i64();
+                    entry.volume = None;
                     if !approval.scripts.is_empty() {
                         entry.scripts = approval.scripts.clone();
                     }
@@ -384,6 +385,7 @@ pub fn apply_project_approvals(context: &Context, project_root: &Path) -> Result
                             scripts: approval.scripts.clone(),
                             tree: String::new(),
                             events: approval.events.clone(),
+                            volume: None,
                         },
                     );
                 }
@@ -407,6 +409,11 @@ fn adopt_project_entry(
     project_root: &Path,
     file: &ProjectApprovals,
 ) -> Result<bool> {
+    // A committed file on removable media is code from that drive. It may say what the
+    // project approved, but it cannot hand itself a decision on this device.
+    if crate::volume::is_removable(project_root) {
+        return Ok(false);
+    }
     let Some(project) = crate::manifest::load(project_root)? else {
         return Ok(false);
     };
@@ -423,6 +430,7 @@ fn adopt_project_entry(
     let key = project_key(project_root);
     let changed = match approvals.get_mut(&key) {
         Some(entry) => {
+            entry.volume = project_volume(project_root);
             // Only the events this machine left undecided are taken: a refusal made here
             // stays a refusal, whatever the repository says.
             let mut adopted_events = false;
@@ -467,6 +475,7 @@ fn adopt_project_entry(
                     scripts: carried.scripts.clone(),
                     tree: String::new(),
                     events: carried.events.clone(),
+                    volume: project_volume(project_root),
                 },
             );
             true
@@ -815,6 +824,7 @@ pub fn record_pending_approval(
                         scripts: baseline,
                         tree: snapshot.tree.clone(),
                         events: BTreeMap::new(),
+                        volume: None,
                     },
                 );
             }
@@ -894,8 +904,13 @@ pub fn project_event_decisions(
         eprintln!("{} {error}", crate::util::yellow("netc: warn:"));
     }
     let hash = project_scripts_hash(project);
+    let volume = project_volume(project_root);
     let entry = load_approvals(context).remove(&project_key(project_root));
-    let covers = entry.as_ref().is_some_and(|entry| entry.integrity == hash);
+    // The scripts and the drive: a decision about one stick does not travel to another one
+    // that happens to be mounted at the same path.
+    let covers = entry
+        .as_ref()
+        .is_some_and(|entry| entry.integrity == hash && entry.volume == volume);
     crate::scripts::gated_map(&project.scripts)
         .into_keys()
         .map(|event| {
@@ -936,13 +951,16 @@ pub fn record_pending_project(
 ) -> Result<()> {
     let key = project_key(project_root);
     let hash = project_scripts_hash(project);
+    let volume = project_volume(project_root);
     update_approvals(context, |approvals| {
         match approvals.get_mut(&key) {
-            // Same scripts: the recorded decision still applies, so nothing to save.
-            Some(entry) if entry.integrity == hash => Ok(false),
-            // The scripts changed, so the earlier decision was about other code.
+            // Same scripts on the same drive: the recorded decision still applies.
+            Some(entry) if entry.integrity == hash && entry.volume == volume => Ok(false),
+            // The scripts moved, or this is another drive at the same path, so the earlier
+            // decision was about other code on another device.
             Some(entry) => {
                 entry.integrity = hash;
+                entry.volume = volume.clone();
                 entry.status = ApprovalStatus::Pending;
                 entry.approved_at = 0;
                 entry.events.clear();
@@ -959,6 +977,7 @@ pub fn record_pending_project(
                         scripts: project_scripts_snapshot(project),
                         tree: String::new(),
                         events: BTreeMap::new(),
+                        volume,
                     },
                 );
                 Ok(true)
@@ -991,6 +1010,12 @@ pub fn save_registry(context: &Context, registry: &BTreeMap<String, RegistryEntr
 /// The resolved path of a project, so one reached through a junction or a relative path
 /// is not counted twice. Used for `registry.json` owners and for approvals of the
 /// project's own scripts.
+/// The volume a project entry's decision is bound to. `None` when the drive cannot be read,
+/// which then has to match the recorded `None` of an entry that was never bound.
+fn project_volume(project_root: &Path) -> Option<String> {
+    crate::volume::of(project_root).map(|volume| volume.id)
+}
+
 pub fn project_key(dir: &Path) -> String {
     dir.canonicalize()
         .unwrap_or_else(|_| dir.to_path_buf())
@@ -2109,6 +2134,11 @@ pub struct ApprovalEntry {
     /// which is why an entry written before this field means exactly what it always meant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub events: BTreeMap<String, ApprovalStatus>,
+    /// The volume a project entry's decision was made on, so another drive mounted at the
+    /// same path does not inherit it. `None` for package entries, and for project entries
+    /// recorded before volumes were tracked, which no longer cover anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<String>,
 }
 
 /// Package approval status.
