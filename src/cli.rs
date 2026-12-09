@@ -67,7 +67,7 @@ fn parse_flags(args: &[String]) -> Result<(Flags, Vec<String>)> {
                     .parse::<i64>()
                     .with_context(|| "--expire value must be a number")?;
                 flags.expire = Some(value);
-            },
+            }
             "--stale" => flags.stale = true,
             "--event" => {
                 index += 1;
@@ -888,7 +888,10 @@ fn command_approve_builds(context: &Context, flags: &Flags, params: &[String]) -
             let mut changed = 0;
             let mut approvals = crate::config::load_approvals_or_error(context)?;
             for entry in approvals.values_mut() {
-                if entry.status == crate::config::ApprovalStatus::Approved && entry.approved_at > 0 && entry.approved_at < cutoff_i64 {
+                if entry.status == crate::config::ApprovalStatus::Approved
+                    && entry.approved_at > 0
+                    && entry.approved_at < cutoff_i64
+                {
                     entry.status = crate::config::ApprovalStatus::Pending;
                     entry.approved_at = 0;
                     changed += 1;
