@@ -7,14 +7,16 @@
 //! `NETC_VOLUME_ID` and `NETC_VOLUME_REMOVABLE` override the answer. Tests set them: proving a
 //! second drive is refused needs two drives, which a test machine does not have.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(windows, target_os = "macos"))]
+use std::path::PathBuf;
 
 /// A drive that holds a path: its identity, and whether it is removable media.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Volume {
-    /// Stable within one boot for one device: the volume serial on Windows, the device number
-    /// elsewhere. Two drives never share it, and a reformat or remount can change it, which
-    /// only makes a decision stale.
+    /// Stable for one device: the volume serial on Windows, the volume UUID on macOS, the
+    /// device number on other systems. Two drives never share it, and a reformat can change
+    /// it, which only makes a decision stale.
     pub id: String,
     /// True for a USB stick or another removable disk.
     pub removable: bool,
@@ -113,20 +115,127 @@ fn platform(path: &Path) -> Option<(String, bool)> {
     use std::os::unix::fs::MetadataExt;
 
     let device = std::fs::metadata(path).ok()?.dev();
-    Some((format!("{device:x}"), is_removable_device(device)))
+    Some((format!("{device:x}"), removable_for(path, device)))
 }
 
-/// Whether the block device behind `dev` reports itself as removable, from sysfs. A device
-/// number that is not a block device (a tmpfs, for example) is not removable.
+/// Whether the device behind `dev` reports itself as removable, from sysfs. A device number
+/// that is not a block device (a tmpfs, for example) is not removable.
 #[cfg(target_os = "linux")]
-fn is_removable_device(dev: u64) -> bool {
+fn removable_for(_path: &Path, dev: u64) -> bool {
     let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
     let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
     std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/removable"))
         .is_ok_and(|text| text.trim() == "1")
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
-fn is_removable_device(_dev: u64) -> bool {
+/// Whether the disk behind `path` reports itself as removable. A device number says which
+/// mounted filesystem it is, not which medium it is on, so this asks `diskutil`, which ships
+/// with the system and knows the medium.
+#[cfg(target_os = "macos")]
+fn removable_for(path: &Path, _dev: u64) -> bool {
+    disk_info(path).is_some_and(|(_, removable)| removable)
+}
+
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+fn removable_for(_path: &Path, _dev: u64) -> bool {
     false
+}
+
+/// The volume UUID and whether it is removable media, from `diskutil`. The UUID is used as the
+/// identity on macOS because a device number can change when the same stick is mounted again.
+#[cfg(target_os = "macos")]
+fn disk_info(path: &Path) -> Option<(String, bool)> {
+    let mount = mount_point(path);
+    let output = std::process::Command::new("diskutil")
+        .arg("info")
+        .arg("-plist")
+        .arg(&mount)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let uuid = plist_string(&text, "VolumeUUID")
+        .or_else(|| plist_string(&text, "DiskUUID"))
+        .filter(|uuid| !uuid.is_empty())?;
+    Some((format!("uuid:{}", uuid.to_lowercase()), removable_of(&text)))
+}
+
+/// The mount point that holds `path`: the deepest `/Volumes/<name>` above it, or `/`.
+#[cfg(target_os = "macos")]
+fn mount_point(path: &Path) -> PathBuf {
+    let absolute = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut best = PathBuf::from("/");
+    if let Ok(entries) = std::fs::read_dir("/Volumes") {
+        for entry in entries.flatten() {
+            let candidate = entry.path();
+            if absolute.starts_with(&candidate)
+                && candidate.as_os_str().len() > best.as_os_str().len()
+            {
+                best = candidate;
+            }
+        }
+    }
+    best
+}
+
+/// Whether a `diskutil` plist says the medium is removable. An ejectable disk counts too:
+/// a stick that reports itself as fixed is still a stick you can pull out.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn removable_of(plist: &str) -> bool {
+    plist_flag(plist, "RemovableMedia").unwrap_or(false)
+        || plist_flag(plist, "Ejectable").unwrap_or(false)
+}
+
+/// A `<true/>` or `<false/>` after a key in a plist. `None` when the key or the value is absent.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plist_flag(plist: &str, key: &str) -> Option<bool> {
+    let rest = &plist[plist.find(&format!("<key>{key}</key>"))?..];
+    match (rest.find("<true/>"), rest.find("<false/>")) {
+        (Some(yes), Some(no)) => Some(yes < no),
+        (Some(_), None) => Some(true),
+        (None, Some(_)) => Some(false),
+        (None, None) => None,
+    }
+}
+
+/// A `<string>` value after a key in a plist. `None` when the key or the value is absent.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn plist_string(plist: &str, key: &str) -> Option<String> {
+    let rest = &plist[plist.find(&format!("<key>{key}</key>"))?..];
+    let open = rest.find("<string>")? + "<string>".len();
+    let close = rest[open..].find("</string>")?;
+    Some(rest[open..open + close].trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{plist_flag, plist_string, removable_of};
+
+    const STICK: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n<dict>\n\t<key>Ejectable</key>\n\t<true/>\n\t<key>RemovableMedia</key>\n\t<true/>\n\t<key>VolumeUUID</key>\n\t<string>1A2B-3C4D</string>\n</dict>\n</plist>";
+
+    #[test]
+    fn a_diskutil_plist_names_the_volume_and_its_medium() {
+        assert_eq!(
+            plist_string(STICK, "VolumeUUID").as_deref(),
+            Some("1A2B-3C4D")
+        );
+        assert_eq!(plist_flag(STICK, "RemovableMedia"), Some(true));
+        assert!(removable_of(STICK));
+        assert_eq!(plist_flag(STICK, "Missing"), None);
+        assert_eq!(plist_string(STICK, "Missing"), None);
+    }
+
+    #[test]
+    fn a_fixed_disk_is_not_removable_media() {
+        let disk = "<dict><key>Ejectable</key><false/><key>RemovableMedia</key><false/></dict>";
+        assert!(!removable_of(disk));
+        let external = "<dict><key>Ejectable</key><true/><key>RemovableMedia</key><false/></dict>";
+        assert!(
+            removable_of(external),
+            "an ejectable disk is treated as removable"
+        );
+        assert!(!removable_of("<dict></dict>"));
+    }
 }
