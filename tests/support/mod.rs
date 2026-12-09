@@ -158,6 +158,17 @@ impl FakeRegistry {
                 let mut reader = BufReader::new(stream.try_clone().expect("cloning the stream"));
                 let mut request = String::new();
                 let _ = reader.read_line(&mut request);
+                // Drain the rest of the request headers. A socket closed with unread bytes
+                // left in it is reset instead of closed, and on Windows that reset can kill
+                // the response still in flight — the client then sees a truncated body.
+                let mut header = String::new();
+                while reader.read_line(&mut header).unwrap_or(0) > 0 {
+                    let end = header == "\r\n" || header == "\n";
+                    header.clear();
+                    if end {
+                        break;
+                    }
+                }
                 let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let (body, content_type) = match served
                     .iter()
@@ -182,6 +193,9 @@ impl FakeRegistry {
                 let _ = stream.write_all(head.as_bytes());
                 let _ = stream.write_all(&body);
                 let _ = stream.flush();
+                // A write shutdown sends the last bytes before the close, so the client is
+                // never left reading a socket the server has already dropped.
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         Self {
