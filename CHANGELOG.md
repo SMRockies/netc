@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 — 2026-12-09
 
 - **A skipped event can fail the install.** `netc install --require-approvals` (and
   `netc add`) exits non-zero and names the lifecycle events held back for lack of a
