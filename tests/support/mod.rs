@@ -262,6 +262,21 @@ pub fn netc_with_node_major(
         .expect("running the netc binary")
 }
 
+/// Runs the binary offline with the Node major it should believe it runs under, so a stale
+/// build can be tested on a machine that has one Node.
+pub fn netc_offline_with_node_major(
+    home: &Path,
+    project: &Path,
+    major: &str,
+    args: &[&str],
+) -> Output {
+    command(home, project, args)
+        .arg("--offline")
+        .env("NETC_NODE_MAJOR", major)
+        .output()
+        .expect("running the netc binary")
+}
+
 /// Runs the binary offline: for project-only work that must never need a registry.
 pub fn netc_offline(home: &Path, project: &Path, args: &[&str]) -> Output {
     command(home, project, args)
