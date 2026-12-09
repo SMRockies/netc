@@ -1585,6 +1585,8 @@ OPTIONS
                    export, when netc.approvals.json differs from this machine
       --all        with approve-builds approve/deny, decide every pending entry
       --prune      with approve-builds log, keep only the newest 200 runs
+      --json       with approve-builds, also print the rows as JSON `[{{number,key,status}}]`
+      --expire <days>  with approve-builds, file approvals older than N days back to pending
       --stale      with approve-builds forget, drop every entry nothing refers to
       --event <n>  with approve-builds approve/deny, decide one event (repeatable)
   -f, --force      re-download and re-extract
