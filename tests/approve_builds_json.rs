@@ -63,3 +63,35 @@ fn the_output_is_one_json_array_and_nothing_else() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn check_keeps_stdout_clean_and_fails_while_a_decision_is_pending() {
+    let root = support::temp_root("approvals-json-check");
+    let (home, project) = scratch(&root);
+
+    // `leaf@1.0.0` is pending, so `--check` has something to refuse.
+    let checked = netc_offline(&home, &project, &["approve-builds", "--json", "--check"]);
+    let out = String::from_utf8_lossy(&checked.stdout).to_string();
+    let err = String::from_utf8_lossy(&checked.stderr).to_string();
+    assert_eq!(
+        checked.status.code(),
+        Some(1),
+        "a pending decision must fail the check: {out}{err}"
+    );
+    assert_eq!(
+        out.lines().count(),
+        1,
+        "the array is the only line on stdout: {out}"
+    );
+    let rows: serde_json::Value = serde_json::from_str(out.trim()).expect("stdout is JSON");
+    let rows = rows.as_array().expect("stdout is an array");
+    assert_eq!(rows.len(), 1, "--check lists only what is pending: {out}");
+    assert_eq!(rows[0]["key"], "leaf@1.0.0");
+    assert_eq!(rows[0]["status"], "pending");
+    assert!(
+        err.contains("build(s) need approval"),
+        "the count is reported on stderr: {err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
