@@ -2,6 +2,10 @@
 
 ## 0.4.1 — 2026-12-10
 
+- **A Mac drive is named by its volume UUID.** `diskutil`'s answer was used only to tell
+  removable media, so a Mac drive was named by its device number while the README promised the
+  volume UUID. The UUID now names the drive, and the device number is the fallback when
+  `diskutil` does not answer.
 - **Read the drive once per run on macOS.** Every approval gate check started `diskutil`
   again, which costs milliseconds. One process now keeps the answer per device, and a drive
   that could not be read is asked again next time. On Windows a read costs about 50

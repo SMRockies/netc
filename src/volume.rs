@@ -371,12 +371,33 @@ fn volume_root(path: &Path) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 fn platform(path: &Path) -> Option<(String, bool)> {
     use std::os::unix::fs::MetadataExt;
 
     let device = std::fs::metadata(path).ok()?.dev();
     Some((filesystem_id(device), removable_for(path, device)))
+}
+
+/// The drive of a path on macOS, named by the volume UUID that `diskutil` reports: a device
+/// number changes when the same stick is mounted again, and the UUID does not.
+#[cfg(target_os = "macos")]
+fn platform(path: &Path) -> Option<(String, bool)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let device = std::fs::metadata(path).ok()?.dev();
+    Some(name_of_mac_drive(disk_info(path), device))
+}
+
+/// The name of a macOS drive and whether it is removable, from what `diskutil` says. Without
+/// an answer the device number names the filesystem, and the medium is taken as fixed, which
+/// is the ordinary case.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn name_of_mac_drive(info: Option<(String, bool)>, device: u64) -> (String, bool) {
+    match info {
+        Some((id, removable)) => (id, removable),
+        None => (format!("{device:x}"), false),
+    }
 }
 
 /// The best name the system keeps for a device: the hardware serial, then the filesystem
@@ -534,7 +555,7 @@ fn uuid_of_device(by_uuid: &Path, device: u64) -> Option<String> {
     None
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn filesystem_id(device: u64) -> String {
     format!("{device:x}")
 }
@@ -546,14 +567,6 @@ fn removable_for(_path: &Path, dev: u64) -> bool {
     let (major, minor) = major_minor(dev);
     std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/removable"))
         .is_ok_and(|text| text.trim() == "1")
-}
-
-/// Whether the disk behind `path` reports itself as removable. A device number says which
-/// mounted filesystem it is, not which medium it is on, so this asks `diskutil`, which ships
-/// with the system and knows the medium.
-#[cfg(target_os = "macos")]
-fn removable_for(path: &Path, _dev: u64) -> bool {
-    disk_info(path).is_some_and(|(_, removable)| removable)
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
@@ -632,8 +645,8 @@ fn plist_string(plist: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_dir, name_of_drive, name_of_windows_drive, plist_flag, plist_string, removable_of,
-        serial_choice,
+        choose_dir, name_of_drive, name_of_mac_drive, name_of_windows_drive, plist_flag,
+        plist_string, removable_of, serial_choice,
     };
     use std::path::Path;
 
@@ -756,6 +769,17 @@ mod tests {
             Some("vol:12345678".to_string())
         );
         assert_eq!(name_of_windows_drive(None, None), None);
+    }
+
+    #[test]
+    fn a_mac_drive_is_named_by_its_volume_uuid() {
+        // What `diskutil` reports is the name.
+        assert_eq!(
+            name_of_mac_drive(Some(("uuid:1a2b-3c4d".to_string(), true)), 0x800),
+            ("uuid:1a2b-3c4d".to_string(), true)
+        );
+        // Without an answer the device number names the filesystem, and the medium is fixed.
+        assert_eq!(name_of_mac_drive(None, 0x800), ("800".to_string(), false));
     }
 
     #[test]

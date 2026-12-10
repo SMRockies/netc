@@ -73,9 +73,13 @@ fn one_run_starts_diskutil_once_for_a_drive() {
     std::env::remove_var("NETC_VOLUME_REMOVABLE");
 
     let first = netc::volume::of(&project).expect("the drive of the project");
+    assert_eq!(
+        first.id, "uuid:1a2b-3c4d",
+        "the volume UUID names the drive, as the fake diskutil reports it"
+    );
     assert!(
         first.removable,
-        "the answer comes from the fake diskutil, which says the medium is removable"
+        "the fake diskutil says the medium is removable"
     );
     assert_eq!(starts(&count), 1, "the first read starts diskutil once");
 

@@ -292,7 +292,7 @@ project's own scripts are different: they run from the stick, with your permissi
   | --- | --- |
   | Windows | the disk's hardware serial, then the volume serial number |
   | Linux | the disk's hardware serial from `/dev/disk/by-id`, then the filesystem UUID from `/dev/disk/by-uuid`, then the device number |
-  | macOS | the volume UUID |
+  | macOS | the volume UUID, then the device number |
 
   Linux and Windows try the hardware serial first because two sticks written from one image
   share a filesystem UUID or a volume serial; the serial is burned into the hardware, so it
