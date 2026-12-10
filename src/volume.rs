@@ -642,6 +642,18 @@ mod tests {
         u64::MAX - u64::from(number)
     }
 
+    /// The key of a path is the device of its filesystem, so another stick mounted again
+    /// under the same path brings a key of its own.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_path_is_keyed_by_its_device() {
+        use std::os::unix::fs::MetadataExt;
+
+        let temp = std::env::temp_dir();
+        let device = std::fs::metadata(&temp).expect("the temp directory").dev();
+        assert_eq!(super::cache::key_of(&temp), Some(device));
+    }
+
     /// Another medium is read again, not served from the answer for the one before it.
     #[test]
     fn another_medium_is_read_again() {
