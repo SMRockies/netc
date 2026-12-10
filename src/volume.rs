@@ -7,9 +7,11 @@
 //! `NETC_VOLUME_ID` and `NETC_VOLUME_REMOVABLE` override the answer. Tests set them: proving a
 //! second drive is refused needs two drives, which a test machine does not have.
 
+use std::collections::HashMap;
 use std::path::Path;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 
 /// A drive that holds a path: its identity, and whether it is removable media.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,6 +22,43 @@ pub struct Volume {
     pub id: String,
     /// True for a USB stick or another removable disk.
     pub removable: bool,
+}
+
+/// Which drive a path is on, as a key that names the drive: its root on Windows, and its
+/// device number elsewhere. Two paths on one drive share a key, so one read serves both.
+#[cfg(windows)]
+type Key = PathBuf;
+#[cfg(unix)]
+type Key = u64;
+
+/// What this process has learned about the drives it has met. Reading a drive opens a device
+/// handle on Windows and starts `diskutil` on macOS, so one install asks once and keeps the
+/// answer for the life of the process.
+static CACHE: OnceLock<Mutex<HashMap<Key, Volume>>> = OnceLock::new();
+
+fn cache() -> &'static Mutex<HashMap<Key, Volume>> {
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remembered(key: &Key) -> Option<Volume> {
+    let cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache.get(key).cloned()
+}
+
+fn remember(key: Key, volume: &Volume) {
+    let mut cache = cache().lock().unwrap_or_else(|error| error.into_inner());
+    cache.insert(key, volume.clone());
+}
+
+/// The remembered answer for a drive, or a fresh read of it, which is then remembered. A read
+/// that fails is not remembered: a drive that was busy once must still be readable later.
+fn remembered_or(key: Key, read: impl FnOnce() -> Option<Volume>) -> Option<Volume> {
+    if let Some(volume) = remembered(&key) {
+        return Some(volume);
+    }
+    let volume = read()?;
+    remember(key, &volume);
+    Some(volume)
 }
 
 /// The volume that holds `path`, or `None` when it cannot be read.
@@ -33,6 +72,36 @@ pub fn of(path: &Path) -> Option<Volume> {
             .is_some_and(|value| value.to_string_lossy() != "0");
         return Some(Volume { id, removable });
     }
+    // A test that names the drive's links, like one that names the drive itself, gets a fresh
+    // answer: those variables can change between calls in one process.
+    if overridden() {
+        return read(path);
+    }
+    remembered_or(key_of(path)?, || read(path))
+}
+
+/// Whether the environment names where the drive's links are kept, which a test does.
+fn overridden() -> bool {
+    ["NETC_DISK_BY_ID", "NETC_DISK_BY_UUID"]
+        .into_iter()
+        .any(|name| std::env::var_os(name).is_some())
+}
+
+/// The key that names the drive holding `path`, or `None` when it cannot be read.
+#[cfg(windows)]
+fn key_of(path: &Path) -> Option<Key> {
+    volume_root(path)
+}
+
+#[cfg(unix)]
+fn key_of(path: &Path) -> Option<Key> {
+    use std::os::unix::fs::MetadataExt;
+
+    std::fs::metadata(path).ok().map(|metadata| metadata.dev())
+}
+
+/// The drive that holds `path`, as the system reports it.
+fn read(path: &Path) -> Option<Volume> {
     let (id, removable) = platform(path)?;
     Some(Volume { id, removable })
 }
@@ -559,6 +628,60 @@ mod tests {
         serial_choice,
     };
     use std::path::Path;
+
+    /// A key no drive in this process uses, so a test of the cache stands alone.
+    #[cfg(windows)]
+    fn unused_key(number: u8) -> super::Key {
+        std::path::PathBuf::from(format!(r"\\?\Z:\netc-no-such-drive-{number}"))
+    }
+
+    #[cfg(unix)]
+    fn unused_key(number: u8) -> super::Key {
+        u64::MAX - u64::from(number)
+    }
+
+    #[test]
+    fn a_drive_is_read_once_and_remembered_for_the_process() {
+        use super::{remembered_or, Volume};
+        use std::cell::Cell;
+
+        let key = unused_key(1);
+        let reads = Cell::new(0);
+        let first = remembered_or(key.clone(), || {
+            reads.set(reads.get() + 1);
+            Some(Volume {
+                id: "id:first".to_string(),
+                removable: false,
+            })
+        });
+        assert_eq!(first.map(|volume| volume.id), Some("id:first".to_string()));
+
+        // The second ask gets the first answer, and the system is not read again.
+        let second = remembered_or(key, || {
+            reads.set(reads.get() + 1);
+            Some(Volume {
+                id: "id:second".to_string(),
+                removable: true,
+            })
+        });
+        assert_eq!(second.map(|volume| volume.id), Some("id:first".to_string()));
+        assert_eq!(reads.get(), 1, "the drive was read more than once");
+    }
+
+    #[test]
+    fn a_read_that_fails_is_not_remembered() {
+        use super::{remembered_or, Volume};
+
+        let key = unused_key(2);
+        assert_eq!(remembered_or(key.clone(), || None), None);
+        let later = remembered_or(key, || {
+            Some(Volume {
+                id: "id:later".to_string(),
+                removable: true,
+            })
+        });
+        assert_eq!(later.map(|volume| volume.id), Some("id:later".to_string()));
+    }
 
     #[test]
     fn a_directory_override_replaces_the_default_and_an_empty_one_does_not() {

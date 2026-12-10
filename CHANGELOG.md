@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.1 — 2026-12-10
+
+- **Read the drive once per install.** The drive lookup opens a device handle on Windows and
+  runs `diskutil` on macOS, and every approval gate check asked again. One process now keeps
+  the answer per drive, so a project on one drive is read once. A read that fails is not kept,
+  because a drive that was busy once can still be read later. A test that names the drive, or
+  where its links are kept, is not cached.
+
 ## 0.4.0 — 2026-12-09
 
 - **A project decision belongs to its drive.** A project's script approval is bound to the
