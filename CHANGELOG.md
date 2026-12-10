@@ -12,6 +12,9 @@
   microseconds and the kept answer saved 12 of them, too little to weigh against an answer
   that goes stale when a stick is swapped in, so the drive is read at every check there. A
   macOS test puts a fake `diskutil` on `PATH` that counts its starts, and finds one per run.
+- **A Mac approval taken before this version asks once more.** An approval recorded on macOS
+  before 0.4.1 carries the old device number, not the volume UUID, so it does not match the
+  drive and its projects ask for a decision again.
 
 ## 0.4.0 — 2026-12-09
 
