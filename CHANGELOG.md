@@ -2,17 +2,11 @@
 
 ## 0.4.1 — 2026-12-10
 
-- **Read the drive once per install.** The drive lookup opens a device handle on Windows and
-  runs `diskutil` on macOS, and every approval gate check asked again. One process now keeps
-  the answer per drive, so a project on one drive is read once. A read that fails is not kept,
-  because a drive that was busy once can still be read later. A test that names the drive, or
-  where its links are kept, is not cached.
-- **Another stick at the same letter is another drive.** On Windows the kept answer was filed
-  under the drive letter, so a stick swapped in at that letter during the same run kept the
-  name of the stick before it, and could inherit its approval. It is now filed under what the
-  medium reports: the volume serial and the disk behind it. A disk image that copies both of
-  them and arrives at the same letter within one run is the remaining case; the drive is read
-  again at the next start.
+- **Read the drive once per run on macOS.** Every approval gate check started `diskutil`
+  again, which costs milliseconds. One process now keeps the answer per device, and a drive
+  that could not be read is asked again next time. On Windows a read costs about 50
+  microseconds and the kept answer saved 12 of them, too little to weigh against an answer
+  that goes stale when a stick is swapped in, so the drive is read at every check there.
 
 ## 0.4.0 — 2026-12-09
 
