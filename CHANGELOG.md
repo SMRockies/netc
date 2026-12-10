@@ -6,7 +6,8 @@
   again, which costs milliseconds. One process now keeps the answer per device, and a drive
   that could not be read is asked again next time. On Windows a read costs about 50
   microseconds and the kept answer saved 12 of them, too little to weigh against an answer
-  that goes stale when a stick is swapped in, so the drive is read at every check there.
+  that goes stale when a stick is swapped in, so the drive is read at every check there. A
+  macOS test puts a fake `diskutil` on `PATH` that counts its starts, and finds one per run.
 
 ## 0.4.0 — 2026-12-09
 
