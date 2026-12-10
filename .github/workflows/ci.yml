@@ -151,7 +151,8 @@ jobs:
           else
             cp "${out}/netc" "dist/${name}/"
           fi
-          cp README.md CHANGELOG.md LICENSE "dist/${name}/"
+          # The README links to DRIVE_CHECK.md, so the archive carries it too.
+          cp README.md CHANGELOG.md DRIVE_CHECK.md LICENSE "dist/${name}/"
           (cd dist && tar -czf "${name}.tar.gz" "${name}" && sha256sum "${name}.tar.gz" > "${name}.tar.gz.sha256")
 
       - name: Attach the archive to the release

@@ -67,7 +67,7 @@ the archive for your machine, and put its version in place of `<version>` below:
 | `netc-<version>-aarch64-apple-darwin.tar.gz` | Mac with Apple silicon (M1 and later) |
 | `netc-<version>-x86_64-apple-darwin.tar.gz` | Mac with an Intel processor |
 
-Each archive holds the binary, plus `README.md`, `CHANGELOG.md` and `LICENSE`. Each has a
+Each archive holds the binary, plus `README.md`, `CHANGELOG.md`, `DRIVE_CHECK.md` and `LICENSE`. Each has a
 `.sha256` file next to it with the same name. The hash in that file must match the one your
 machine computes. Check it before the first run, so a damaged or swapped download is caught
 first; if it differs, do not run the binary, download again, and open an issue if it still
