@@ -298,6 +298,11 @@ project's own scripts are different: they run from the stick, with your permissi
   share a filesystem UUID or a volume serial; the serial is burned into the hardware, so it
   tells them apart. When the system keeps none of these names, the device number is used.
 
+  Windows reads the hardware serial by opening the physical disk behind the volume. When that
+  is refused — a normal user often cannot open `\\.\PhysicalDriveN` — or the disk keeps no
+  serial, netc falls back to the volume serial number. Two sticks written from one image then
+  look alike, so a decision made on one of them covers the other too.
+
   A drive that cannot be read matches nothing: its scripts stay skipped,
   `approve-builds --check` fails, and `approve` refuses until the drive can be read. An
   approval recorded before netc 0.4.0 carries no drive and no longer counts, so those projects
@@ -311,6 +316,10 @@ project's own scripts are different: they run from the stick, with your permissi
 * The project's own `node_modules/.bin` stays on the `PATH` of its scripts, because that is
   where the project's tools live. Those scripts are bound to the drive, so the decision covers
   it.
+
+Every test of this reads a drive name that the test wrote itself. `DRIVE_CHECK.md` is the
+short check that reads a real stick on Windows, Linux and macOS, and compares the name netc
+records with the name the system reports.
 
 That is the part worth being careful about: a committed file makes a build run without anyone
 at the keyboard agreeing to it. Treat it like any other code that runs on your machine — read
