@@ -7,6 +7,12 @@
   the answer per drive, so a project on one drive is read once. A read that fails is not kept,
   because a drive that was busy once can still be read later. A test that names the drive, or
   where its links are kept, is not cached.
+- **Another stick at the same letter is another drive.** On Windows the kept answer was filed
+  under the drive letter, so a stick swapped in at that letter during the same run kept the
+  name of the stick before it, and could inherit its approval. It is now filed under what the
+  medium reports: the volume serial and the disk behind it. A disk image that copies both of
+  them and arrives at the same letter within one run is the remaining case; the drive is read
+  again at the next start.
 
 ## 0.4.0 — 2026-12-09
 

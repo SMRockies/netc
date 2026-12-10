@@ -24,10 +24,11 @@ pub struct Volume {
     pub removable: bool,
 }
 
-/// Which drive a path is on, as a key that names the drive: its root on Windows, and its
-/// device number elsewhere. Two paths on one drive share a key, so one read serves both.
+/// Which drive a path is on, as a key that names the drive. On Windows it is what the medium
+/// says about itself, the volume serial and the disk behind it, so a stick put in the place of
+/// another one is a new drive. Elsewhere it is the device number.
 #[cfg(windows)]
-type Key = PathBuf;
+type Key = (u32, Option<u32>);
 #[cfg(unix)]
 type Key = u64;
 
@@ -90,7 +91,11 @@ fn overridden() -> bool {
 /// The key that names the drive holding `path`, or `None` when it cannot be read.
 #[cfg(windows)]
 fn key_of(path: &Path) -> Option<Key> {
-    volume_root(path)
+    let root = volume_root(path)?;
+    // Not the letter: another stick put at the same letter has to be read again, not served
+    // from the answer for the one that was there before.
+    let serial = volume_serial(&root)?;
+    Some((serial, disk_number(&root)))
 }
 
 #[cfg(unix)]
@@ -151,23 +156,35 @@ extern "system" {
 
 #[cfg(windows)]
 fn platform(path: &Path) -> Option<(String, bool)> {
-    use std::os::windows::ffi::OsStrExt;
-
     /// `DRIVE_REMOVABLE` from `GetDriveTypeW`.
     const DRIVE_REMOVABLE: u32 = 2;
 
     let root = volume_root(path)?;
-    let wide: Vec<u16> = root
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path, and every out-pointer is either null or
-    // points at a live local of the size the call expects.
-    unsafe {
-        let kind = GetDriveTypeW(wide.as_ptr());
-        let mut serial: u32 = 0;
-        let ok = GetVolumeInformationW(
+    let kind = drive_type(&root);
+    let hardware = hardware_serial(&root);
+    let id = name_of_windows_drive(hardware, volume_serial(&root))?;
+    Some((id, kind == DRIVE_REMOVABLE))
+}
+
+/// The kind of drive at `root`, as `GetDriveTypeW` reports it.
+#[cfg(windows)]
+fn drive_type(root: &Path) -> u32 {
+    let wide = wide_os(root);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path, and the call reads nothing else.
+    unsafe { GetDriveTypeW(wide.as_ptr()) }
+}
+
+/// The serial the system keeps for the volume that holds `path`. It is in the filesystem, so
+/// a disk image copies it; that is why it does not name the drive on its own.
+#[cfg(windows)]
+fn volume_serial(path: &Path) -> Option<u32> {
+    // The call wants the root of the volume, not a directory in it.
+    let root = volume_root(path)?;
+    let wide = wide_os(&root);
+    let mut serial: u32 = 0;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path, and `serial` is a live `u32`.
+    let ok = unsafe {
+        GetVolumeInformationW(
             wide.as_ptr(),
             std::ptr::null_mut(),
             0,
@@ -176,14 +193,9 @@ fn platform(path: &Path) -> Option<(String, bool)> {
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             0,
-        );
-        if ok == 0 {
-            return None;
-        }
-        let hardware = hardware_serial(&root);
-        let id = name_of_windows_drive(hardware, Some(serial))?;
-        Some((id, kind == DRIVE_REMOVABLE))
-    }
+        )
+    };
+    (ok != 0).then_some(serial)
 }
 
 /// The name of a drive from the names Windows can give it: the serial burned into the disk
@@ -215,6 +227,16 @@ impl Drop for Device {
 #[cfg(windows)]
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(windows)]
+fn wide_os(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 #[cfg(windows)]
@@ -632,7 +654,7 @@ mod tests {
     /// A key no drive in this process uses, so a test of the cache stands alone.
     #[cfg(windows)]
     fn unused_key(number: u8) -> super::Key {
-        std::path::PathBuf::from(format!(r"\\?\Z:\netc-no-such-drive-{number}"))
+        (u32::MAX - u32::from(number), Some(0))
     }
 
     #[cfg(unix)]
@@ -640,10 +662,22 @@ mod tests {
         u64::MAX - u64::from(number)
     }
 
-    /// A copy of a cache key, which is a path on Windows and a number elsewhere.
-    #[allow(clippy::clone_on_copy)]
-    fn copy_key(key: &super::Key) -> super::Key {
-        key.clone()
+    /// The key of a drive holds what the medium reports, not the letter it is mounted at, so
+    /// another stick put at that letter is read again.
+    #[cfg(windows)]
+    #[test]
+    fn a_key_is_named_by_the_volume_and_not_by_its_letter() {
+        use super::{key_of, volume_serial};
+
+        let temp = std::env::temp_dir();
+        let key = key_of(&temp).expect("a key for the temp directory");
+        assert_eq!(
+            Some(key.0),
+            volume_serial(&temp),
+            "the key holds the serial the medium reports"
+        );
+        // A second path on the same drive has the same key, so one read serves both.
+        assert_eq!(key_of(&temp.join("netc-key-test")), Some(key));
     }
 
     #[test]
@@ -653,7 +687,7 @@ mod tests {
 
         let key = unused_key(1);
         let reads = Cell::new(0);
-        let first = remembered_or(copy_key(&key), || {
+        let first = remembered_or(key, || {
             reads.set(reads.get() + 1);
             Some(Volume {
                 id: "id:first".to_string(),
@@ -679,7 +713,7 @@ mod tests {
         use super::{remembered_or, Volume};
 
         let key = unused_key(2);
-        assert_eq!(remembered_or(copy_key(&key), || None), None);
+        assert_eq!(remembered_or(key, || None), None);
         let later = remembered_or(key, || {
             Some(Volume {
                 id: "id:later".to_string(),
