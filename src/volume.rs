@@ -640,6 +640,12 @@ mod tests {
         u64::MAX - u64::from(number)
     }
 
+    /// A copy of a cache key, which is a path on Windows and a number elsewhere.
+    #[allow(clippy::clone_on_copy)]
+    fn copy_key(key: &super::Key) -> super::Key {
+        key.clone()
+    }
+
     #[test]
     fn a_drive_is_read_once_and_remembered_for_the_process() {
         use super::{remembered_or, Volume};
@@ -647,7 +653,7 @@ mod tests {
 
         let key = unused_key(1);
         let reads = Cell::new(0);
-        let first = remembered_or(key.clone(), || {
+        let first = remembered_or(copy_key(&key), || {
             reads.set(reads.get() + 1);
             Some(Volume {
                 id: "id:first".to_string(),
@@ -673,7 +679,7 @@ mod tests {
         use super::{remembered_or, Volume};
 
         let key = unused_key(2);
-        assert_eq!(remembered_or(key.clone(), || None), None);
+        assert_eq!(remembered_or(copy_key(&key), || None), None);
         let later = remembered_or(key, || {
             Some(Volume {
                 id: "id:later".to_string(),
